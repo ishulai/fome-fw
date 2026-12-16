@@ -170,12 +170,12 @@ static void doRunFuelInjBench(size_t humanIndex, float onTime, float offTime, in
 	pinbench(onTime, offTime, count, enginePins.injectors[humanIndex - 1]);
 }
 
-static void doRunSparkBench(size_t humanIndex, float onTime, float offTime, int count) {
-	if (humanIndex < 1 || humanIndex > engine->engineState.cylinderCount) {
-		efiPrintf("Invalid index: %d", humanIndex);
+static void doRunSparkBench(float humanIndex, float onTime, float offTime, float count) {
+	if (!FlashInterlock::validSparkTest(humanIndex, onTime, offTime, count)) {
+		warning(ObdCode::CUSTOM_ERR_BENCH_PARAM, "Invalid spark bench parameters");
 		return;
 	}
-	pinbench(onTime, offTime, count, enginePins.coils[humanIndex - 1], true);
+	pinbench(onTime, offTime, (size_t)count, enginePins.coils[(size_t)humanIndex - 1], true);
 }
 
 static void doRunBenchTestLuaOutput(size_t humanIndex, float onTime, float offTime, int count) {
@@ -205,7 +205,7 @@ static void fuelInjBench(float onTime, float offTime, float count) {
  * sparkbench2 1 5 1000 2
  */
 static void sparkBenchExt(float humanIndex, float onTime, float offTime, float count) {
-	doRunSparkBench((int)humanIndex, onTime, offTime, (int)count);
+	doRunSparkBench(humanIndex, onTime, offTime, count);
 }
 
 /**

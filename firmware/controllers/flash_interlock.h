@@ -45,6 +45,14 @@ public:
 	}
 
 #if EFI_ENGINE_CONTROL
+	// Apply the existing TunerStudio limits at both entry points, before
+	// converting console floats to integer counts or timer intervals.
+	static bool validSparkTest(float index, float onMs, float offMs, float count) {
+		return index >= 1 && index <= engine->engineState.cylinderCount && index == (int)index &&
+			   onMs >= 0.1f && onMs <= 10 && offMs >= 0 && offMs <= 2000 &&
+			   count >= 1 && count <= 50 && count == (int)count;
+	}
+
 	static bool drivingBenchCoil() {
 		// A late or missing LOW must never suppress the idle watchdog.
 		return benchHigh && getTimeNowNt() < benchDeadline;
@@ -86,7 +94,7 @@ public:
 	static bool pulse(OutputPin* pin, efitick_t start, efitick_t end) {
 		chibios_rt::CriticalSectionLocker lock;
 		if (!benchPending || busy() || benchPin || !pin || hasFirmwareError() || start >= end ||
-			end <= getTimeNowNt() || !quiescent()) {
+			end <= getTimeNowNt() || end - start > US2NT(10000) || !quiescent()) {
 			return false;
 		}
 		benchPin = pin;

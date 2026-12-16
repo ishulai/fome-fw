@@ -3992,6 +3992,12 @@ TEST(TcCachedTiming, FastLoopToKnockAndPageEdit) {
 
 TEST(FlashInterlock, RejectMotionPendingWorkAndOrphanHigh) {
 	EngineTestHelper eth(engine_type_e::TEST_ENGINE);
+	// Mock GPIO objects outlive EngineTestHelper. Establish the cold pin
+	// levels before explicitly injecting each orphan HIGH below.
+	for (size_t i = 0; i < MAX_CYLINDER_COUNT; i++) {
+		enginePins.coils[i].setLow();
+		enginePins.trailingCoils[i].setLow();
+	}
 	auto& rotation = engine->rpmCalculator;
 	auto& trigger = engine->triggerCentral;
 	auto& ignition = engine->ignitionEvents;
@@ -4094,5 +4100,38 @@ TEST(FlashInterlock, MutualExclusionWithRealScheduledIgnition) {
 		EXPECT_FALSE(enginePins.coils[4].getLogicValue());
 		EXPECT_EQ(engine->scheduler.size(), 0);
 		EXPECT_TRUE(FlashInterlock(true));
+	}
+}
+
+TEST(FlashInterlock, RejectOutOfRangeSparkBenchDuration) {
+	EngineTestHelper eth(engine_type_e::TEST_ENGINE);
+	auto& pin = enginePins.coils[0];
+	pin.setLow();
+	ASSERT_TRUE(FlashInterlock::requestBench());
+	const auto start = getTimeNowNt() + US2NT(50);
+	EXPECT_FALSE(FlashInterlock::pulse(&pin, start, start + US2NT(10001)));
+	eth.moveTimeForwardAndInvokeEventsUs(1000);
+	EXPECT_FALSE(pin.getLogicValue());
+	FlashInterlock::finishBench();
+	eth.moveTimeForwardAndInvokeEventsUs(11000);
+	EXPECT_FALSE(pin.getLogicValue());
+	EXPECT_FALSE(FlashInterlock::busy());
+}
+
+TEST(FlashInterlock, ValidateSparkTestBeforeNumericConversion) {
+	EngineTestHelper eth(engine_type_e::TEST_ENGINE);
+	setCylinderCount(6);
+	EXPECT_TRUE(FlashInterlock::validSparkTest(1, 0.1f, 0, 1));
+	EXPECT_TRUE(FlashInterlock::validSparkTest(6, 10, 2000, 50));
+	EXPECT_FALSE(FlashInterlock::validSparkTest(7, 3, 500, 3));
+	EXPECT_FALSE(FlashInterlock::validSparkTest(1, 10.1f, 500, 3));
+	EXPECT_FALSE(FlashInterlock::validSparkTest(1, 3, 2001, 3));
+	EXPECT_FALSE(FlashInterlock::validSparkTest(1, 3, 500, 51));
+	EXPECT_FALSE(FlashInterlock::validSparkTest(1, 3, 500, 1.5f));
+	for (float value : {-1.f, NAN, INFINITY}) {
+		EXPECT_FALSE(FlashInterlock::validSparkTest(value, 3, 500, 3));
+		EXPECT_FALSE(FlashInterlock::validSparkTest(1, value, 500, 3));
+		EXPECT_FALSE(FlashInterlock::validSparkTest(1, 3, value, 3));
+		EXPECT_FALSE(FlashInterlock::validSparkTest(1, 3, 500, value));
 	}
 }
