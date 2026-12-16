@@ -28,6 +28,11 @@ or
 
 # Changelog
 
+## Unreleased
+
+### Fixed
+ - Mark the shared BusFault entry as a Thumb function on Cortex-M7.
+
 ## December 2026 Release
 
 ### Breaking Changes

@@ -7,6 +7,7 @@
 .type HardFault_Handler, %function
 .type UsageFault_Handler, %function
 .type MemManage_Handler, %function
+.type BusFault_Handler, %function
 
 .global HardFault_Handler
 .global BusFault_Handler
