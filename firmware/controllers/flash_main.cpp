@@ -13,6 +13,7 @@
 
 #include "mpu_util.h"
 #include "flash_main.h"
+#include "flash_interlock.h"
 #include "config_steps.h"
 #include "eficonsole.h"
 
@@ -88,7 +89,7 @@ static void writePending() {
 		efiPrintf("Page changed before flash write, burn again");
 		return;
 	}
-	writeToFlashLocked(pendingRevision);
+	writeToFlashLocked(pendingRevision, true);
 }
 
 void writeToFlashIfPending() {
@@ -98,10 +99,7 @@ void writeToFlashIfPending() {
 		return;
 	}
 
-	// The write stalls the CPU, so no sensor updates: that time doesn't count towards their readings' age
-	Sensor::inhibitTimeouts(true);
 	writePending();
-	Sensor::inhibitTimeouts(false);
 }
 
 using ConfigurationStorage::FlashState;
@@ -155,7 +153,37 @@ void writeToFlashNow() {
 	writeToFlashLocked(engine->tcSession.pageRevision());
 }
 
-void writeToFlashLocked(uint32_t revision) {
+void rejectDirectFlashWrite(uint32_t revision) {
+	// A failed explicit save cannot grant or retain intervention permission.
+	engine->tcSession.persistenceComplete(revision, false);
+	warning(ObdCode::CUSTOM_ERR_FLASH_WRITE_FAILED, "Flash refused, stop engine and bench tests first");
+}
+
+void writeToFlashLocked(uint32_t revision, bool deferred) {
+	FlashInterlock admission(!allowFlashWhileRunning());
+	if (!admission) {
+		// Deferred burns remain pending. Recheck the revision on every retry.
+		if (!deferred) {
+			rejectDirectFlashWrite(revision);
+		}
+		return;
+	}
+	// Do not inhibit sensor timeouts while waiting for a stopped engine.
+	const bool stall = deferred && !allowFlashWhileRunning();
+	if (stall) {
+		Sensor::inhibitTimeouts(true);
+	}
+	writeToFlashAdmitted(revision, admission);
+	if (stall) {
+		Sensor::inhibitTimeouts(false);
+	}
+}
+
+void writeToFlashAdmitted(uint32_t revision, const FlashInterlock& admission) {
+	if (!admission) {
+		rejectDirectFlashWrite(revision);
+		return;
+	}
 	chibios_rt::MutexLocker lock(flashWriteMutex);
 	engine->configBurnTimer.reset();
 	auto result = SaveResult::FailedFirst;

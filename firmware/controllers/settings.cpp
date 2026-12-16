@@ -8,6 +8,10 @@
 
 #include "pch.h"
 #include "config_steps.h"
+#if EFI_INTERNAL_FLASH
+#include "flash_interlock.h"
+#include "mpu_util.h"
+#endif
 
 #if !EFI_UNIT_TEST
 
@@ -553,9 +557,21 @@ void setEngineType(int value) {
 	setEngineType((engine_type_e)value);
 }
 
-void setEngineType(engine_type_e value) {
+void setEngineType(engine_type_e value, void (*beforeChange)()) {
 	{
 		ConfigChangeLock lock;
+#if EFI_INTERNAL_FLASH
+		// A refused preset must not reset the running engine configuration
+		// or invoke the TunerStudio fatal/reboot path.
+		FlashInterlock admission(!allowFlashWhileRunning());
+		if (!admission) {
+			rejectDirectFlashWrite(engine->tcSession.pageRevision());
+			return;
+		}
+#endif
+		if (beforeChange) {
+			beforeChange();
+		}
 		{
 #if EFI_PROD_CODE
 			chibios_rt::CriticalSectionLocker csl;
@@ -568,7 +584,7 @@ void setEngineType(engine_type_e value) {
 
 #if EFI_INTERNAL_FLASH
 		// Flash operations may sleep. Keep the page lock but release the system lock.
-		writeToFlashLocked(engine->tcSession.pageRevision());
+		writeToFlashAdmitted(engine->tcSession.pageRevision(), admission);
 #endif // EFI_INTERNAL_FLASH
 	}
 

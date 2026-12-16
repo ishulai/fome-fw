@@ -12,7 +12,7 @@ public:
 		}
 
 		chibios_rt::CriticalSectionLocker lock;
-		if (!busy() && !benchPending && quiescent()) {
+		if (!busy() && !benchPending && !benchPin && quiescent()) {
 			writing = m_owns = m_allowed = true;
 		}
 	}
@@ -34,29 +34,33 @@ public:
 	// Scheduler callers already hold the system lock. An idle pending burn
 	// or a sleeping bench worker must never block ordinary ignition.
 	static bool busy() {
-		return writing || benchPin;
+		return writing || benchHigh;
 	}
 
 #if EFI_ENGINE_CONTROL
 	static bool requestBench() {
 		chibios_rt::CriticalSectionLocker lock;
-		if (busy() || benchPending || !quiescent()) {
+		if (busy() || benchPending || benchPin || hasFirmwareError() || !quiescent()) {
 			return false;
 		}
 		benchPending = true;
 		return true;
 	}
 
-	// Cancellation stops further starts. A queued pair owns its slot through
-	// its LOW callback, even if the worker stops before that callback runs.
+	// Cancellation stops further starts. An energized pulse owns its slot
+	// through LOW, even if the worker stops before that callback runs.
 	static void finishBench() {
 		chibios_rt::CriticalSectionLocker lock;
 		benchPending = false;
+		if (!benchHigh) {
+			benchPin = nullptr;
+		}
 	}
 
 	static bool pulse(OutputPin* pin, efitick_t start, efitick_t end) {
 		chibios_rt::CriticalSectionLocker lock;
-		if (!benchPending || busy() || !pin || start >= end || end <= getTimeNowNt() || !quiescent()) {
+		if (!benchPending || busy() || benchPin || !pin || hasFirmwareError() || start >= end ||
+			end <= getTimeNowNt() || !quiescent()) {
 			return false;
 		}
 		benchPin = pin;
@@ -76,6 +80,7 @@ private:
 	bool m_allowed = false;
 	static inline bool writing = false;
 	static inline bool benchPending = false;
+	static inline bool benchHigh = false;
 	static inline OutputPin* benchPin = nullptr;
 
 	static bool quiescent() {
@@ -102,17 +107,20 @@ private:
 	}
 
 #if EFI_ENGINE_CONTROL
-	static inline bool benchHigh = false;
 	static inline uintptr_t benchId = 0;
 	static inline efitick_t benchDeadline = 0;
 
 	static void benchCharge(uintptr_t id) {
 		chibios_rt::CriticalSectionLocker lock;
-		if (id == benchId && benchPin && benchPending && !writing && !benchHigh &&
-			getTimeNowNt() < benchDeadline && quiescent()) {
-			benchHigh = true;
-			benchPin->setValue(true);
+		if (id != benchId || !benchPin || benchHigh) {
+			return;
 		}
+		if (!benchPending || writing || hasFirmwareError() || getTimeNowNt() >= benchDeadline || !quiescent()) {
+			benchPin = nullptr;
+			return;
+		}
+		benchHigh = true;
+		benchPin->setValue(true);
 	}
 
 	static void benchRelease(uintptr_t id) {

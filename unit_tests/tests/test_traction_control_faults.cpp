@@ -3986,3 +3986,102 @@ TEST(TcCachedTiming, FastLoopToKnockAndPageEdit) {
 		EXPECT_EQ(stConsume(), 0);
 	}
 }
+
+#include "flash_interlock.h"
+#include "spark_logic.h"
+
+TEST(FlashInterlock, RejectMotionPendingWorkAndOrphanHigh) {
+	EngineTestHelper eth(engine_type_e::TEST_ENGINE);
+	auto& rotation = engine->rpmCalculator;
+	auto& trigger = engine->triggerCentral;
+	auto& ignition = engine->ignitionEvents;
+	EXPECT_TRUE(FlashInterlock(true));
+	trigger.directSelfStimulation = true;
+	EXPECT_FALSE(FlashInterlock(true));
+	EXPECT_TRUE(FlashInterlock(false));
+	trigger.directSelfStimulation = false;
+	trigger.isSpinningJustForWatchdog = true;
+	EXPECT_FALSE(FlashInterlock(true));
+	trigger.isSpinningJustForWatchdog = false;
+	engineConfiguration->isFasterEngineSpinUpEnabled = true;
+	rotation.setSpinningUp(getTimeNowNt());
+	ASSERT_TRUE(rotation.isStopped());
+	ASSERT_TRUE(rotation.isSpinningUp());
+	EXPECT_FALSE(FlashInterlock(true));
+	rotation.setRpmValue(600);
+	EXPECT_FALSE(FlashInterlock(true));
+	rotation.setStopSpinning();
+	ignition.elements[0].trailing.state = SparkPulse::State::Pending;
+	EXPECT_FALSE(FlashInterlock(true));
+	ignition.elements[0].trailing.state = SparkPulse::State::Idle;
+	enginePins.coils[0].setHigh();
+	EXPECT_FALSE(FlashInterlock(true));
+	enginePins.coils[0].setLow();
+	enginePins.trailingCoils[0].setHigh();
+	EXPECT_FALSE(FlashInterlock(true));
+	enginePins.trailingCoils[0].setLow();
+	EXPECT_TRUE(FlashInterlock(true));
+}
+
+TEST(FlashInterlock, ExclusiveWithSparkBenchIncludingCancellation) {
+	EngineTestHelper eth(engine_type_e::TEST_ENGINE);
+	auto& pin = enginePins.coils[0];
+	pin.setLow();
+	{
+		FlashInterlock writer(true);
+		ASSERT_TRUE(writer);
+		EXPECT_FALSE(FlashInterlock(true));
+		EXPECT_FALSE(FlashInterlock::requestBench());
+		EXPECT_TRUE(FlashInterlock::busy());
+	}
+	EXPECT_FALSE(FlashInterlock::busy());
+	ASSERT_TRUE(FlashInterlock::requestBench());
+	EXPECT_FALSE(FlashInterlock(true));
+	const auto now = getTimeNowNt();
+	EXPECT_TRUE(FlashInterlock::pulse(&pin, now + US2NT(50), now + US2NT(3050)));
+	eth.moveTimeForwardAndInvokeEventsUs(100);
+	EXPECT_TRUE(pin.getLogicValue());
+	FlashInterlock::finishBench();
+	EXPECT_TRUE(FlashInterlock::busy());
+	EXPECT_FALSE(FlashInterlock(true));
+	eth.moveTimeForwardAndInvokeEventsUs(3000);
+	EXPECT_FALSE(pin.getLogicValue());
+	EXPECT_FALSE(FlashInterlock::busy());
+	EXPECT_TRUE(FlashInterlock(true));
+}
+
+TEST(FlashInterlock, MutualExclusionWithRealScheduledIgnition) {
+	for (bool writeFirst : {false, true}) {
+		SCOPED_TRACE(writeFirst);
+		EngineTestHelper eth(engine_type_e::TEST_ENGINE);
+		setCylinderCount(6);
+		engineConfiguration->ignitionMode = IM_WASTED_SPARK;
+		engineConfiguration->isIgnitionEnabled = true;
+		engineConfiguration->isInjectionEnabled = false;
+		prepareOutputSignals();
+		for (int i = 0; i < 6; i++) {
+			engine->cylinders[i].setIgnitionTimingBtdc(10);
+		}
+		engine->rpmCalculator.oneDegreeUs = 1e6f / 6000;
+		engine->ignitionState.sparkDwell = 3;
+		engine->ignitionState.dwellAngle = 18;
+		initializeIgnitionActions();
+		{
+			FlashInterlock writer(writeFirst);
+			ASSERT_TRUE(writer);
+			onTriggerEventSparkLogic({getTimeNowNt(), getTriggerCentral()->toTrgPhase({450}),
+									  getTriggerCentral()->toTrgPhase({474}), {450}, {474}});
+			EXPECT_EQ(engine->scheduler.size() > 0, !writeFirst);
+			EXPECT_FALSE(FlashInterlock(true));
+			eth.moveTimeForwardAndInvokeEventsUs(800);
+			EXPECT_EQ(enginePins.coils[1].getLogicValue(), !writeFirst);
+			EXPECT_EQ(enginePins.coils[4].getLogicValue(), !writeFirst);
+			EXPECT_FALSE(FlashInterlock(true));
+			eth.moveTimeForwardAndInvokeEventsUs(6000);
+		}
+		EXPECT_FALSE(enginePins.coils[1].getLogicValue());
+		EXPECT_FALSE(enginePins.coils[4].getLogicValue());
+		EXPECT_EQ(engine->scheduler.size(), 0);
+		EXPECT_TRUE(FlashInterlock(true));
+	}
+}

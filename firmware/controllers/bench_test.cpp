@@ -27,6 +27,7 @@
 
 #include "flash_main.h"
 #include "bench_test.h"
+#include "flash_interlock.h"
 #include "main_trigger_callback.h"
 #include "periodic_thread_controller.h"
 #include "electronic_throttle.h"
@@ -48,8 +49,11 @@
 #endif // BOARD_TLE8888_COUNT
 
 static bool isRunningBench = false;
+// Cancellation may leave the worker asleep until the end of a pulse.
+static bool benchWorkerBusy = false;
 
 bool isRunningBenchTest() {
+	chibios_rt::CriticalSectionLocker lock;
 	return isRunningBench;
 }
 
@@ -77,23 +81,24 @@ struct BenchParams {
 	float OnTimeMs;
 	float OffTimeMs;
 	size_t Count = 1;
+	bool spark = false;
 };
 
-static void runBench(BenchParams& params) {
-	int onTimeUs = MS2US(std::max(0.1f, params.OnTimeMs));
-	int offTimeUs = MS2US(std::max(0.1f, params.OffTimeMs));
-
-	if (onTimeUs > TOO_FAR_INTO_FUTURE_US) {
-		firmwareError(ObdCode::CUSTOM_ERR_BENCH_PARAM, "onTime above limit %dus", TOO_FAR_INTO_FUTURE_US);
+static void runBench(const BenchParams& params) {
+	// Allow for the scheduled start delay and reject invalid values before
+	// converting to integer microseconds or asking the scheduler for a pair.
+	if (!(params.OnTimeMs > 0 && MS2US(params.OnTimeMs) < TOO_FAR_INTO_FUTURE_US - 50 &&
+		  params.OffTimeMs >= 0 && MS2US(params.OffTimeMs) < INT32_MAX - TOO_FAR_INTO_FUTURE_US)) {
+		warning(ObdCode::CUSTOM_ERR_BENCH_PARAM, "Invalid bench pulse duration");
 		return;
 	}
+	int onTimeUs = MS2US(std::max(0.1f, params.OnTimeMs));
+	int offTimeUs = MS2US(std::max(0.1f, params.OffTimeMs));
 
 	efiPrintf("Running bench: ON_TIME=%d us OFF_TIME=%d us Counter=%d", onTimeUs, offTimeUs, params.Count);
 	efiPrintf("output on %s", hwPortname(params.Pin->m_brainPin));
 
-	isRunningBench = true;
-
-	for (size_t i = 0; isRunningBench && i < params.Count; i++) {
+	for (size_t i = 0; isRunningBenchTest() && i < params.Count; i++) {
 		engine->outputChannels.testBenchIter = i;
 		efitick_t nowNt = getTimeNowNt();
 		// start in a short time so the scheduler can precisely schedule the start event
@@ -101,11 +106,17 @@ static void runBench(BenchParams& params) {
 		efitick_t endTime = startTime + US2NT(onTimeUs);
 
 		// Schedule both events, or neither: an output turned on with nothing to turn it off would stay on
-		TimedAction pulse[] = {
-				{startTime, {benchOn, params.Pin}},
-				{endTime, {benchOff, params.Pin}},
-		};
-		engine->scheduler.scheduleTogether("bench", pulse, efi::size(pulse));
+		if (params.spark) {
+			if (!FlashInterlock::pulse(params.Pin, startTime, endTime)) {
+				break;
+			}
+		} else {
+			TimedAction pulse[] = {
+					{startTime, {benchOn, params.Pin}},
+					{endTime, {benchOff, params.Pin}},
+			};
+			engine->scheduler.scheduleTogether("bench", pulse, efi::size(pulse));
+		}
 
 		// Wait one full cycle time for the event + delay to happen
 		chThdSleepMicroseconds(onTimeUs + offTimeUs);
@@ -114,7 +125,6 @@ static void runBench(BenchParams& params) {
 	engine->outputChannels.testBenchIter++;
 
 	efiPrintf("Done!");
-	isRunningBench = false;
 }
 
 static bool isBenchTestPending = false;
@@ -124,16 +134,23 @@ static BenchParams benchParams;
 
 static chibios_rt::CounterSemaphore benchSemaphore(0);
 
-static void pinbench(float ontime, float offtime, size_t iterations, OutputPin& pin) {
-	benchParams = {&pin, ontime, offtime, iterations};
-
-	// let's signal bench thread to wake up
-	isBenchTestPending = true;
+static void pinbench(float ontime, float offtime, size_t iterations, OutputPin& pin, bool spark = false) {
+	{
+		chibios_rt::CriticalSectionLocker lock;
+		if (isBenchTestPending || benchWorkerBusy || (spark && !FlashInterlock::requestBench())) {
+			return;
+		}
+		benchParams = {&pin, ontime, offtime, iterations, spark};
+		isBenchTestPending = true;
+	}
 	benchSemaphore.signal();
 }
 
 static void cancelBenchTest() {
+	chibios_rt::CriticalSectionLocker lock;
+	isBenchTestPending = false;
 	isRunningBench = false;
+	FlashInterlock::finishBench();
 }
 
 /*==========================================================================*/
@@ -151,7 +168,7 @@ static void doRunSparkBench(size_t humanIndex, float onTime, float offTime, int 
 		efiPrintf("Invalid index: %d", humanIndex);
 		return;
 	}
-	pinbench(onTime, offTime, count, enginePins.coils[humanIndex - 1]);
+	pinbench(onTime, offTime, count, enginePins.coils[humanIndex - 1], true);
 }
 
 static void doRunBenchTestLuaOutput(size_t humanIndex, float onTime, float offTime, int count) {
@@ -249,9 +266,24 @@ private:
 		while (true) {
 			benchSemaphore.wait();
 
-			if (isBenchTestPending) {
-				isBenchTestPending = false;
-				runBench(benchParams);
+			// Snapshot both edges together. Another request must never redirect
+			// the paired release to a different pin.
+			BenchParams params{};
+			{
+				chibios_rt::CriticalSectionLocker lock;
+				if (isBenchTestPending) {
+					isBenchTestPending = false;
+					benchWorkerBusy = isRunningBench = true;
+					params = benchParams;
+				}
+			}
+			if (params.Pin) {
+				runBench(params);
+				chibios_rt::CriticalSectionLocker lock;
+				if (params.spark) {
+					FlashInterlock::finishBench();
+				}
+				benchWorkerBusy = isRunningBench = false;
 			}
 
 			if (widebandUpdatePendingIndex >= 0) {
@@ -471,13 +503,11 @@ void executeTSCommand(uint16_t subsystem, uint16_t index) {
 			break;
 
 		case TS_SET_ENGINE_TYPE:
-			fatalErrorForPresetApply();
-			setEngineType(index);
+			setEngineType(static_cast<engine_type_e>(index), fatalErrorForPresetApply);
 			break;
 
 		case TS_SET_DEFAULT_ENGINE:
-			fatalErrorForPresetApply();
-			setEngineType(engine_type_e::DEFAULT_ENGINE_TYPE);
+			setEngineType(engine_type_e::DEFAULT_ENGINE_TYPE, fatalErrorForPresetApply);
 			break;
 
 		case 0x79:

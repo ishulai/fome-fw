@@ -103,13 +103,9 @@ void doPeriodicSlowCallback() {
 
 	engine->rpmCalculator.onSlowCallback();
 
-	if (engine->triggerCentral.directSelfStimulation || engine->rpmCalculator.isStopped()) {
-		/**
-		 * rusEfi usually runs on hardware which halts execution while writing to internal flash, so we
-		 * postpone writes to until engine is stopped. Writes in case of self-stimulation are fine.
-		 *
-		 * todo: allow writing if 2nd bank of flash is used
-		 */
+	// Direct stimulation can drive real outputs. The writer rechecks motion
+	// and pending ignition work under the scheduler lock before admission.
+	if (!engine->triggerCentral.directSelfStimulation && engine->rpmCalculator.isStopped()) {
 #if EFI_INTERNAL_FLASH
 		writeToFlashIfPending();
 #endif /* EFI_INTERNAL_FLASH */

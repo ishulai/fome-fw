@@ -63,6 +63,7 @@ or
  - Invalid air and torque inputs now clear native reduction and park the torque model's throttle request.
  - Disabling native traction control clears its pending intervention. Independent engine limits retain their own authority.
  - Selecting Active traction control now waits for a successful save. Unrelated configuration changes cannot activate an unsaved selection.
+ - On boards that stall during flash writes, direct saves and presets require a stopped engine and idle ignition outputs. Deferred burns wait for those conditions, including during self-stimulation and spark bench tests.
  - Builds with EFI_PRESERVE_RESIDENT_BOOT keep the saved tune's version field when loading valid settings from internal flash.
  - Active traction control requires two matching, valid tune copies. TunerStudio reports unverified copies while the engine can still recover its settings from one good copy.
 

@@ -15,7 +15,7 @@ void printConfiguration(const engine_configuration_s* engineConfiguration);
 void scheduleStopEngine();
 
 void setEngineType(int value);
-void setEngineType(engine_type_e value);
+void setEngineType(engine_type_e value, void (*beforeChange)() = nullptr);
 
 void printDateTime();
 void setDateTime(const char* const isoDateTime);

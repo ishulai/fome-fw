@@ -19,7 +19,10 @@ void initFlash();
  */
 void writeToFlashNow();
 // Startup, preset changes and deferred burns already hold ConfigChangeLock.
-void writeToFlashLocked(uint32_t revision);
+class FlashInterlock;
+void writeToFlashLocked(uint32_t revision, bool deferred = false);
+void writeToFlashAdmitted(uint32_t revision, const FlashInterlock& admission);
+void rejectDirectFlashWrite(uint32_t revision);
 void setNeedToWriteConfiguration(uint32_t revision);
 /**
  * @return true if an flash write is pending

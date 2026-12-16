@@ -21,3 +21,11 @@ With EFI_WIDEBAND_LEGACY_STATUS_CAN2 enabled and the internal wideband selected,
 Enter throttle, pedal and ETB endpoints manually. The template omits automatic calibration transfers and dependent controls that could overwrite endpoints during project initialization.
 
 Test with an isolated controller mock. Start with a blank project, repeat with matching settings, then select controller settings in a deliberate conflict. Verify unchanged endpoint bytes and no unsolicited write or burn. Project-to-controller synchronization can issue a burn automatically. Check the resulting controller data even if the desktop Difference Report throws an exception.
+
+## Flash writes and ignition
+
+When the board stalls during internal storage, the application admits a configuration write only when rotation has stopped, no direct self-stimulation is active, no ignition work remains, coil outputs are low and no spark bench job is reserved. Deferred burns retry with the original page revision. A new edit supersedes the pending burn. A refused direct write or preset issues a warning and retires TC authority. It leaves both saved copies unchanged, so the previous saved choice can qualify on restart.
+
+The scheduler and flash writer use the same short lock for admission. An admitted write prevents new ignition starts through completion, without holding the scheduler lock across flash operations. A spark bench pair reserves the pin through its release after charging, even on cancellation. Motion or cancellation before the bench start prevents charging. Only the matching bench release may end that pulse. A bench request and a pending burn cannot block normal ignition while waiting.
+
+Software admission cannot prevent an external starter from turning during an erase. Do not crank or initiate stimulation during a save. Verify flash latency, event service and actual pin levels on isolated hardware before relying on this behavior.
