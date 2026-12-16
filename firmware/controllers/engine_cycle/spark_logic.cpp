@@ -490,8 +490,22 @@ static void planPrimary(IgnitionEvent& event, float target, float dwellMs, float
 	}
 
 	event.target = target;
-	event.intendedDwell = dwellMs;
+	event.requestedDwell = dwellMs;
 	const auto distance = distanceToTarget(event);
+	// A late request for more energy cannot make the elapsed portion of
+	// the stroke available again. Retain the previous shorter nominal for
+	// this one pulse only if its minimum still fits and the new one does
+	// not. Replan BOTH edges so a target beyond the old cutoff from now
+	// can still be met. Never extend a deadline on an energized output.
+	if (event.sparkDwell > 0 && event.sparkDwell < dwellMs) {
+		const float elapsed = std::max(0.0f, NT2USF(getTimeNowNt() - phase.timestamp));
+		const float remaining = distance * clock - elapsed;
+		if (remaining >= 800 * event.sparkDwell && remaining < 800 * dwellMs) {
+			dwellMs = event.sparkDwell;
+			notice(ShortLead);
+		}
+	}
+	event.intendedDwell = dwellMs;
 	const float dwellUs = dwellMs * 1000;
 	// Preserve the prepared HIGH exactly when it gives between minimum and
 	// nominal dwell. Allow for float rounding at the nominal boundary.
@@ -605,7 +619,7 @@ void IgnitionEventList::onTooth(const EnginePhaseInfo& phase) {
 		} else if (!event.waitingForTooth && !event.primary.charge.action) {
 			retirePrimary(event);
 		} else if (event.waitingForTooth || target != event.target || degreeUs != previousClock ||
-				   event.intendedDwell != engine->ignitionState.getDwell()) {
+				   event.requestedDwell != engine->ignitionState.getDwell()) {
 			planPrimary(event, target, engine->ignitionState.getDwell());
 		}
 	});
@@ -724,7 +738,7 @@ void turnSparkPinHigh(IgnitionContext ctx) {
 	if (!ctx.isExtraSpark && (engine->ignitionEvents.tracking & (1u << ctx.eventIndex))) {
 		const auto target = readTarget(event);
 		const auto dwellMs = engine->ignitionState.getDwell();
-		if (target != event.target || dwellMs != event.intendedDwell) {
+		if (target != event.target || dwellMs != event.requestedDwell) {
 			planPrimary(event, target, dwellMs);
 			return;
 		}

@@ -23,7 +23,7 @@ If a burn fails, keep the engine off and verify both records before restarting. 
 
 ## What the indicators mean
 
-The dropdown is the requested mode. The live panel shows the controller's effective mode and whether TC actually applied retard. **Active** can include waiting for sensors, braking, protection or recovery. **Tracking slip** means a new reduction is possible. **Applying TC retard** reflects the last ignition calculation, including amounts too small to display on a rounded gauge.
+The dropdown is the requested mode. The live panel shows the controller's effective mode and whether the ignition calculation requested TC retard. **Active** can include waiting for sensors, braking, protection or recovery. **Tracking slip** means a new reduction is possible. **TC retard requested** reflects the last ignition calculation, including amounts too small to display on a rounded gauge.
 
 | Channel | Interpretation |
 | --- | --- |
@@ -32,7 +32,9 @@ The dropdown is the requested mode. The live panel shows the controller's effect
 | TC_activeState | 0 off, 1 monitoring, 2 intervening, 3 recovering, 4 fault release, 5 inhibited, 6 qualifying. |
 | TC_activeReason | 0 no specific fault, 1 brake, 2 invalid wheel, 3 stale wheel, 4 missing wheel, 5 malformed frame, 6 timing, 7 gear lost, 8 shift, 9 invalid demand, 10 protection, 11 repeated faults, 12 low speed, 13 brake unknown, 14 clutch, 15 implausible speeds, 16 out of range, 17 invalid curve. |
 | TC_previewValid / TC_shadowReduction / TC_shadowRetard | Validity, percentage and degrees for the hypothetical response. TC_tcState and TC_tcReason describe the observer. |
-| TC_intervening / Torque_reduction_tcActualReduction / Torque_reduction_tcActualRetard | Applied TC status, percentage and degrees at consumption. Independent engine limits have separate ownership. |
+| TC_intervening / Torque_reduction_tcActualReduction / Torque_reduction_tcActualRetard | TC status, percentage and degrees commanded at consumption. Independent engine limits have separate ownership. |
+
+Timing limits can prevent delivery of some or all of a request. See [ignition timing and dwell](docs/traction-control/ignition.md) for the spark limit flags, command timing and what to measure at the output.
 
 ## If it fails
 

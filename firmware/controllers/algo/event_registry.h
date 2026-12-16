@@ -58,6 +58,7 @@ public:
 
 	SparkPulse trailing;
 	efidur_t trailingDelay;
+	float requestedDwell = 0;
 	float intendedDwell = 0;
 	uint8_t sparksRemaining = 0;
 	scheduling_s trailingSparkFire;

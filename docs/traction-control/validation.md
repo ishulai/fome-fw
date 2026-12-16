@@ -14,7 +14,7 @@ An offline replay reproduced this ordering. A reported dwell ratio can include e
 - On an isolated, instrumented bench, measure output edges and current with a protected test load. Check cranking and speed transitions, timing recalculation, coincident deadlines, loss and recovery of synchronization, ignition cuts, shared outputs and backup timeouts. Confirm the maximum on-time and the safe output state after each case.
 - Verify target timing and stack headroom under load, sensor freshness, CAN and wideband behavior, and configuration persistence and recovery after interrupted writes. Independently review the calibration and qualify traction control inhibition, requalification and actual intervention before any vehicle trials.
 
-This notice changes documentation only. Physical qualification remains open.
+The V3.2 development branch adds a [scheduling correction](ignition.md). Run IgnitionOrder, IgnitionStroke, IgnitionFaultOrder, IgnitionDispatch, IgnitionRetirement, IgnitionCamShift, FlashInterlock, TcCachedTiming and TcIgnitionAuthority. Check both members of every pair, count all transitions through the next passage and verify cutoff ownership after a late retarget. Compare the independent knock request before and after session retirement. Include a stalled write request during an armed charge. Physical qualification remains open.
 
 ## Air and torque inputs
 
@@ -38,6 +38,6 @@ Run TcV3, TcV31 and TcPersistence with the active-capable host profile. Check st
 
 ## Comparing results
 
-Pair each [build](builds.md) with its own INI. Compare the generated page structure, live channel order, logging fields, record version and page length. The working page spans 28,304 bytes. The operating mode occupies byte 28,298. Check the selected and effective modes separately and compare the actual intervention flag with actuator consumption.
+Pair each [build](builds.md) with its own INI. Compare the generated page structure, live channel order, logging fields, record version and page length. The working page spans 28,304 bytes. The operating mode occupies byte 28,298. Check the selected and effective modes separately and compare the intervention flag with the command at actuator consumption.
 
 Use synthetic inputs. Retain raw measurements and any controller-specific evidence separately. Host tests and static stack estimates do not qualify target scheduling, stack headroom under load, wiring, flash behavior under power loss or vehicle dynamics. Offline acceptance does not authorize installation.

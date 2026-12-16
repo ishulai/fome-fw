@@ -836,3 +836,76 @@ TEST(IgnitionOrder, RetargetInvalidatesReleaseButKeepsOriginalCutoff) {
 		EXPECT_NE(0, log.sparkLimitCount);
 	}
 }
+
+TEST(IgnitionOrder, LateDwellIncreaseDoesNotMoveSparkPastReachableTarget) {
+	// Slot 4, 20 BTDC, prepared 2 ms at 1000 RPM. HIGH was 448, LOW 460.
+	// The longer 5 ms request needs 4 ms minimum, the shorter one 1.6.
+	for (int scenario : {0, 1, 2, 3}) {
+		SCOPED_TRACE(scenario);
+		EngineTestHelper eth(engine_type_e::TEST_ENGINE);
+		setTimeNowUs(100000);
+		prepareSix(1000, 20, 2);
+		engine->rpmCalculator.oneDegreeUs = 1e6f / 6000;
+		engine->ignitionState.sparkDwell = 5;
+		engine->ignitionState.dwellAngle = 30;
+		const bool infeasible = scenario == 3;
+		if (infeasible) {
+			engine->cylinders[1].setIgnitionTimingBtdc(31);
+		}
+		OutputRecorder recorder;
+		// With 3.667 ms lead the shorter pulse must start later. A blind
+		// start at the tooth and a 3 ms cutoff would still spark early.
+		const int start = scenario == 0 ? 424 : infeasible ? 444 : 438;
+		onTriggerEventSparkLogic(sparkTooth(start, 468));
+		auto& slot = engine->ignitionEvents.elements[4];
+		if (scenario == 2) {
+			engine->scheduler.cancel(&slot.sparkEvent.scheduling);
+		}
+		eth.moveTimeForwardAndInvokeEventsUs(12000);
+		const bool retained = scenario == 1 || scenario == 2;
+		EXPECT_EQ(retained ? 2 : 5, slot.intendedDwell);
+		EXPECT_EQ(5, slot.sparkDwell);
+		EXPECT_EQ(scenario != 0, bool(engine->torqueReductionController.sparkLimitFlags & 2));
+		for (int pin : {1, 4}) {
+			auto pulses = recorder.pulses(OutputKind::Coil, pin);
+			ASSERT_EQ(1u, pulses.size());
+			EXPECT_FALSE(pulses.front().stillActive);
+			EXPECT_NEAR(retained ? 101666 : infeasible ? 100000 : 101000, pulses.front().startUs, 1);
+			EXPECT_NEAR(retained ? (scenario == 2 ? 104666 : 103666) : infeasible ? 104000 : 106000,
+						pulses.front().endUs, infeasible ? 11 : 1);
+		}
+		EXPECT_EQ(0, engine->scheduler.size());
+		EXPECT_EQ(0, engine->module<TriggerScheduler>()->getQueueSizeForUnitTest());
+	}
+}
+
+TEST(IgnitionOrder, RetainedDwellLastsOnlyOnePassage) {
+	EngineTestHelper eth(engine_type_e::TEST_ENGINE);
+	setTimeNowUs(100000);
+	prepareSix(7500, 20, 2);
+	engine->rpmCalculator.oneDegreeUs = 1e6f / 45000;
+	engine->ignitionState.sparkDwell = 5;
+	engine->ignitionState.dwellAngle = 225;
+	OutputRecorder recorder;
+	// STEP 1303. At 366 deg only 2.089 ms remain. Without the fallback
+	// 80% of 5 ms places LOW 86 degrees late. Follow the next two TDCs.
+	for (int angle = 366; angle <= 1188; angle += 6) {
+		eth.setTimeAndInvokeEventsUs(100000 + int(std::round((angle - 366) * 1000.0 / 45)));
+		auto phase = sparkTooth(angle % 720, (angle + 6) % 720);
+		engine->module<TriggerScheduler>()->onEnginePhase(7500, phase);
+		onTriggerEventSparkLogic(phase);
+	}
+	eth.moveTimeForwardAndInvokeEventsUs(10000);
+	for (int pin : {1, 4}) {
+		auto pulses = recorder.pulses(OutputKind::Coil, pin);
+		ASSERT_EQ(3u, pulses.size());
+		for (int i = 0; i < 3; i++) {
+			EXPECT_FALSE(pulses[i].stillActive);
+			EXPECT_NEAR(100000 + (94 + i * 360) * 1000.0 / 45, pulses[i].endUs, 2);
+			EXPECT_NEAR(i == 0 ? 2000 : 5000, pulses[i].endUs - pulses[i].startUs, 2);
+		}
+	}
+	EXPECT_TRUE(engine->torqueReductionController.sparkLimitFlags & 2);
+	EXPECT_EQ(0, engine->scheduler.size());
+	EXPECT_EQ(0, engine->module<TriggerScheduler>()->getQueueSizeForUnitTest());
+}
