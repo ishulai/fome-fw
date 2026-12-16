@@ -1048,10 +1048,28 @@ uint32_t TcSession::pageRevision() const {
 	return m_pageRevision;
 }
 
-void TcSession::persistenceComplete(uint32_t revision, bool success) {
+void TcSession::persistenceStarted(uint32_t revision) {
 	chibios_rt::CriticalSectionLocker lock;
-	if (success && revision == m_pageRevision) {
-		m_savedActive = config->tcOperatingMode == TcOperatingMode::Active;
+	if (revision == m_pageRevision) {
+		// A retry without an edit can erase a previously good pair. Retire its
+		// authority before the first erase, even on flash-while-running boards.
+		// If the page is replaced mid-write, its stale completion will be
+		// ignored. Keep reporting unverified copies until a fresh verification.
+		m_storageFault = true;
+		m_savedActive = false;
+		revoke(Stop::Storage);
+	}
+}
+
+void TcSession::persistenceComplete(uint32_t revision, bool redundant) {
+	chibios_rt::CriticalSectionLocker lock;
+	if (revision != m_pageRevision) {
+		return;
+	}
+	m_storageFault = !redundant;
+	m_savedActive = redundant && config->tcOperatingMode == TcOperatingMode::Active;
+	if (!redundant) {
+		revoke(Stop::Storage);
 	}
 }
 
@@ -1121,7 +1139,9 @@ void TcSession::publish() {
 	log.permission = m_generation != 0;
 	log.grantGeneration = m_epoch;
 	log.grantResult = 0;
-	if (!observing() && config->tcOperatingMode != TcOperatingMode::Disabled) {
+	if (m_storageFault) {
+		log.grantResult = 7;
+	} else if (!observing() && config->tcOperatingMode != TcOperatingMode::Disabled) {
 		log.grantResult = 5;
 	} else if (config->tcOperatingMode == TcOperatingMode::Active) {
 		if (EFI_TC_SHADOW_ONLY) {

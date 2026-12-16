@@ -17,7 +17,7 @@
 #include "eficonsole.h"
 
 #include "flash_int.h"
-#include "crc_accelerator.h"
+#include "configuration_storage.h"
 
 #if EFI_TUNER_STUDIO
 #include "tunerstudio.h"
@@ -28,17 +28,6 @@
 static bool needToWriteConfiguration = false;
 static uint32_t pendingRevision;
 static void writePending();
-
-/**
- * https://sourceforge.net/p/rusefi/tickets/335/
- *
- * In order to preserve at least one copy of the tune in case of electrical issues address of second configuration copy
- * should be in a different sector of flash since complete flash sectors are erased on write.
- */
-
-static uint32_t flashStateCrc(const persistent_config_container_s& state) {
-	return singleCrc(&state.persistentConfiguration, sizeof(persistent_config_s));
-}
 
 #if EFI_FLASH_WRITE_THREAD
 chibios_rt::BinarySemaphore flashWriteSemaphore(/*taken =*/true);
@@ -58,7 +47,7 @@ static void flashWriteThread(void*) {
 }
 #endif // EFI_FLASH_WRITE_THREAD
 
-// Only writeToFlashNow() changes it, under flashWriteMutex
+// Only writeToFlashLocked() changes it, under flashWriteMutex
 static volatile uint32_t flashWriteSequence = 0;
 
 uint32_t getFlashWriteSequence() {
@@ -99,7 +88,7 @@ static void writePending() {
 		efiPrintf("Page changed before flash write, burn again");
 		return;
 	}
-	writeToFlashNow();
+	writeToFlashLocked(pendingRevision);
 }
 
 void writeToFlashIfPending() {
@@ -115,176 +104,116 @@ void writeToFlashIfPending() {
 	Sensor::inhibitTimeouts(false);
 }
 
-// Erase and write a copy of the configuration at the specified address
-template <typename TStorage>
-int eraseAndFlashCopy(flashaddr_t storageAddress, const TStorage& data) {
-	// error already reported, return
-	if (!storageAddress) {
-		return FLASH_RETURN_SUCCESS;
+using ConfigurationStorage::FlashState;
+using ConfigurationStorage::LoadResult;
+using ConfigurationStorage::SaveResult;
+
+#if EFI_STORAGE_INT_FLASH == TRUE
+namespace {
+using ConfigurationStorage::Copies;
+using ConfigurationStorage::Record;
+
+struct InternalFlash {
+	uint32_t revision;
+	int error = FLASH_RETURN_SUCCESS;
+
+	bool current() const {
+		return revision == engine->tcSession.pageRevision();
 	}
 
-	auto err = intFlashErase(storageAddress, sizeof(TStorage));
-	if (FLASH_RETURN_SUCCESS != err) {
-		efiPrintf("Failed to erase flash at 0x%08x: %d", storageAddress, err);
-		return err;
+	bool read(flashaddr_t address, Record& record) const {
+		efiPrintf("readFromFlash %x", address);
+		return intFlashRead(address, reinterpret_cast<char*>(&record), sizeof(record)) == FLASH_RETURN_SUCCESS;
 	}
 
-	err = intFlashWrite(storageAddress, reinterpret_cast<const char*>(&data), sizeof(TStorage));
-	if (FLASH_RETURN_SUCCESS != err) {
-		efiPrintf("Failed to write flash at 0x%08x: %d", storageAddress, err);
-		return err;
+	bool matches(flashaddr_t address, const Record& record) const {
+		return intFlashCompare(address, reinterpret_cast<const char*>(&record), sizeof(record));
 	}
 
-	return err;
+	bool write(flashaddr_t address, const Record& record) {
+		error = intFlashErase(address, sizeof(record));
+		if (error == FLASH_RETURN_SUCCESS) {
+			error = intFlashWrite(address, reinterpret_cast<const char*>(&record), sizeof(record));
+		}
+		return error == FLASH_RETURN_SUCCESS;
+	}
+};
+
+Copies copies() {
+	return {getFlashAddrFirstCopy(), getFlashAddrSecondCopy()};
 }
+} // namespace
+#endif
 
 bool burnWithoutFlash = false;
 
-// writeToFlashNow() runs on the flash writer thread, and directly from the console, presets and
-// config resets. Two at once interleave erases and writes of the same sectors, and the second erase
-// fails.
 static chibios_rt::Mutex flashWriteMutex;
 
 void writeToFlashNow() {
-	chibios_rt::MutexLocker lock(flashWriteMutex);
+	// Direct writes must exclude TunerStudio edits just like deferred writes.
+	ConfigChangeLock lock;
+	writeToFlashLocked(engine->tcSession.pageRevision());
+}
 
-	const auto revision = engine->tcSession.pageRevision();
+void writeToFlashLocked(uint32_t revision) {
+	chibios_rt::MutexLocker lock(flashWriteMutex);
 	engine->configBurnTimer.reset();
-	bool isSuccess = false;
+	auto result = SaveResult::FailedFirst;
+	engine->tcSession.persistenceStarted(revision);
 
 	if (burnWithoutFlash) {
+		engine->tcSession.persistenceComplete(revision, false);
 		needToWriteConfiguration = false;
 		return;
 	}
 	efiPrintf("Writing pending configuration...");
 
-	// Set up the container
-	persistentState.size = sizeof(persistentState);
-	persistentState.version = FLASH_DATA_VERSION;
-	persistentState.value = flashStateCrc(persistentState);
-
 #if EFI_STORAGE_INT_FLASH == TRUE
 	flashWriteSequence = flashWriteSequence + 1;
-
-	// Flash two copies. A failed write isn't fatal: the tune in RAM is still good, and stopping a
-	// running engine wouldn't fix the flash. Booting falls back to the second copy when the first
-	// fails its CRC, so never risk the second copy once the first has failed.
-	int result1 = eraseAndFlashCopy(getFlashAddrFirstCopy(), persistentState);
-	int result2 = FLASH_RETURN_SUCCESS;
-	if (result1 != FLASH_RETURN_SUCCESS) {
-		warning(ObdCode::CUSTOM_ERR_FLASH_WRITE_FAILED, "Flash write failed (first copy: %d), burn again", result1);
-	} else if (getFlashAddrSecondCopy()) {
-		/* Only if second copy is supported */
-		result2 = eraseAndFlashCopy(getFlashAddrSecondCopy(), persistentState);
-		if (result2 != FLASH_RETURN_SUCCESS) {
-			warning(ObdCode::CUSTOM_ERR_FLASH_WRITE_FAILED,
-					"Flash write failed (second copy: %d), burn again",
-					result2);
-		}
-	}
-
+	InternalFlash flash{revision};
+	result = copies().save(flash, persistentState);
 	flashWriteSequence = flashWriteSequence + 1;
 
-	// handle success/failure
-	isSuccess = getFlashAddrFirstCopy() && (result1 == FLASH_RETURN_SUCCESS) && (result2 == FLASH_RETURN_SUCCESS);
+	if (result == SaveResult::FailedFirst || result == SaveResult::FailedSecond) {
+		const int copy = result == SaveResult::FailedFirst ? 1 : 2;
+		if (flash.error == FLASH_RETURN_SUCCESS) {
+			warning(ObdCode::CUSTOM_ERR_FLASH_WRITE_FAILED, "Flash copy %d unverified, burn again", copy);
+		} else {
+			warning(ObdCode::CUSTOM_ERR_FLASH_WRITE_FAILED, "Flash copy %d failed (%d), burn again", copy, flash.error);
+		}
+	}
 #endif
 
-	engine->tcSession.persistenceComplete(revision, isSuccess);
-	if (isSuccess) {
+	engine->tcSession.persistenceComplete(revision, result == SaveResult::Redundant);
+	if (result == SaveResult::Redundant || result == SaveResult::Single) {
 		efiPrintf("FLASH_SUCCESS");
 	} else {
 		efiPrintf("Flashing failed");
 	}
-
 	resetMaxValues();
-
-	// Write complete, clear the flag
 	needToWriteConfiguration = false;
 }
 
 static void doResetConfiguration() {
-	resetConfigurationExt(engineConfiguration->engineType);
-
-	// Apply it, like a burn would
+	{
+		ConfigChangeLock lock;
+		resetConfigurationExt(engineConfiguration->engineType);
+	}
 	incrementGlobalConfigurationVersion();
-}
-
-enum class FlashState {
-	Ok,
-	CrcFailed,
-	IncompatibleVersion,
-	// all is well, but we're on a fresh chip with blank memory
-	BlankChip,
-};
-
-/**
- * Read single copy of rusEFI configuration from flash
- */
-static FlashState readOneConfigurationCopy(flashaddr_t address) {
-	efiPrintf("readFromFlash %x", address);
-
-	// error already reported, return
-	if (!address) {
-		return FlashState::BlankChip;
-	}
-
-	intFlashRead(address, (char*)&persistentState, sizeof(persistentState));
-
-	auto flashCrc = flashStateCrc(persistentState);
-
-	if (flashCrc != persistentState.value) {
-		// If the stored crc is all 1s, that probably means the flash is actually blank, not that the crc failed.
-		if (persistentState.value == ((decltype(persistentState.value))-1)) {
-			return FlashState::BlankChip;
-		} else {
-			return FlashState::CrcFailed;
-		}
-	} else if (persistentState.version != FLASH_DATA_VERSION || persistentState.size != sizeof(persistentState)) {
-		return FlashState::IncompatibleVersion;
-	} else {
-		return FlashState::Ok;
-	}
-}
-
-/**
- * this method could and should be executed before we have any
- * connectivity so no console output here
- *
- * in this method we read first copy of configuration in flash. if that first copy has CRC or other issues we read
- * second copy.
- */
-static FlashState readConfiguration() {
-#if EFI_STORAGE_INT_FLASH == TRUE
-	auto firstCopyAddr = getFlashAddrFirstCopy();
-	auto secondyCopyAddr = getFlashAddrSecondCopy();
-
-	FlashState firstCopy = readOneConfigurationCopy(firstCopyAddr);
-
-	if (firstCopy == FlashState::Ok) {
-		// First copy looks OK, don't even need to check second copy.
-		return firstCopy;
-	}
-
-	/* no second copy? */
-	if (getFlashAddrSecondCopy() == 0x0) {
-		return firstCopy;
-	}
-
-	efiPrintf("Reading second configuration copy");
-	return readOneConfigurationCopy(secondyCopyAddr);
-#endif
-
-	// In case of neither of those cases, return that things went OK?
-	return FlashState::Ok;
 }
 
 void readFromFlash() {
 	chibios_rt::MutexLocker lock(flashWriteMutex);
 	engine->tcSession.pageChanging();
 	const auto revision = engine->tcSession.pageRevision();
-	FlashState result = readConfiguration();
+	LoadResult result{FlashState::Ok, false};
+#if EFI_STORAGE_INT_FLASH == TRUE
+	InternalFlash flash{revision};
+	result = copies().load(flash, persistentState);
+#endif
+	engine->tcSession.persistenceComplete(revision, result.redundant);
 
-	switch (result) {
+	switch (result.state) {
 		case FlashState::CrcFailed:
 			warning(ObdCode::CUSTOM_ERR_FLASH_CRC_FAILED, "flash CRC failed");
 			efiPrintf("Need to reset flash to default due to CRC mismatch");
@@ -302,7 +231,6 @@ void readFromFlash() {
 		case FlashState::Ok:
 			// At this point we know that CRC and version number is what we expect. Safe to assume it's a valid
 			// configuration.
-			engine->tcSession.persistenceComplete(revision, true);
 			efiPrintf("Read valid configuration from flash!");
 			break;
 	}

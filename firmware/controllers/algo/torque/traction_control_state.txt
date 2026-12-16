@@ -35,8 +35,8 @@ struct_no_prefix traction_control_state_s
 	bit intervening;TC retard applied at last consumption
 	uint8_t activeState;Active controller state;"", 1, 0, 0, 6, 0
 	uint8_t activeReason;Active inhibit reason;"", 1, 0, 0, 20, 0
-	uint8_t grantResult;TC status 0 inactive 1 waiting for sensors 2 running 3 startup or edit 4 latched 5 invalid profile 6 shadow build;"", 1, 0, 0, 6, 0
-	uint8_t revokeReason;TC revocation reason;"", 1, 0, 0, 7, 0
+	uint8_t grantResult;TC status 0 inactive 1 waiting for sensors 2 running 3 startup or edit 4 latched 5 invalid profile 6 shadow build 7 unverified copies;"", 1, 0, 0, 7, 0
+	uint8_t revokeReason;TC revocation reason (8 storage);"", 1, 0, 0, 8, 0
 	uint32_t nolog grantGeneration;TC authority epoch;"", 1, 0, 0, 0, 0
 	uint16_t fastPasses;Completed fast passes;"", 1, 0, 0, 0, 0
 	uint16_t fastOverlaps;Rejected overlapping fast passes;"", 1, 0, 0, 0, 0

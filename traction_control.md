@@ -13,11 +13,13 @@ Open **Torque model > Traction control > Operating mode**. Use the INI built wit
 
 **Importing an Active tune can enable intervention.** The mode travels with the tune. There is no second confirmation, stationary interlock or per-start command. A partial import or an older tune missing the field can leave the current selection intact. Previously unused bytes on other controllers are not guaranteed to be zero. Check the selection before applying any calibration. Use Shadow for observation.
 
-A controller page write invalidates pending TC retard at the next use, including during fault recovery. A page write also suspends Active until a successful save or a reload from valid flash. Choosing Shadow or Disabled stops intervention immediately at the next use. Changing back to Active requires a save even if Active was saved previously. A console setting change, applying the configuration and the Burn acknowledgment cannot complete that save.
+A controller page write invalidates pending TC retard at the next use, including during fault recovery. A page write also suspends Active until a verified save or a reload from two identical valid tune copies. Choosing Shadow or Disabled stops intervention immediately at the next use. Changing back to Active requires a save even if Active was saved previously. A console setting change, applying the configuration and the Burn acknowledgment cannot complete that save.
 
 **TunerStudio can burn automatically.** Sending project settings with Active can write the selection and immediately request Burn. A partial import without this field can retain and save a pending Active choice. Check the controller and project selections before synchronizing. A deferred burn superseded by a newer page edit needs another Burn. Verify successful completion and the effective mode. Unburned changes can be lost at restart.
 
-If a burn fails, keep the engine off and verify both records before restarting. A valid first copy containing Active can survive a failed second copy. An unsaved switch to Shadow or Disabled can also leave Active in flash. A saved Active selection qualifies again automatically, including after an ordinary tuning change. If a change requires a power cycle, TC stays inhibited until the configuration can be applied. A new qualifying interval starts from zero, even if the observer already shows a large request.
+**Unverified tune copies** means the controller lacks two matching, valid records. It can recover engine settings from one good copy. A recovered Active selection operates in Shadow. Disabled remains Disabled. Verify the entire recovered tune and desired selection before requesting another Burn. Hardware with only one copy cannot qualify Active.
+
+If a burn fails, keep the engine off and verify both records before restarting. A deactivation that never reached flash can leave two identical old Active copies. Both new copies can also be complete before a late error or power loss. A matching saved Active selection qualifies again automatically, including after an ordinary tuning change. If a change requires a power cycle, TC stays inhibited until the configuration can be applied. A new qualifying interval starts from zero, even if the observer already shows a large request.
 
 ## What the indicators mean
 
@@ -26,7 +28,7 @@ The dropdown is the requested mode. The live panel shows the controller's effect
 | Channel | Interpretation |
 | --- | --- |
 | TC_selectedMode / TC_effectiveMode | Controller selection and running mode, using the codes above. Invalid mode bytes force Disabled. |
-| TC_grantResult | Compatibility channel for status. 0 inactive, 1 waiting for wheel and brake data, 2 active controller running, 3 startup or outstanding edit, 4 fault lockout, 5 invalid or unsupported configuration, 6 shadow-only firmware. |
+| TC_grantResult | Compatibility channel for status. 0 inactive, 1 waiting for wheel and brake data, 2 active controller running, 3 startup or outstanding edit, 4 fault lockout, 5 invalid or unsupported configuration, 6 shadow-only firmware, 7 unverified tune copies. |
 | TC_activeState | 0 off, 1 monitoring, 2 intervening, 3 recovering, 4 fault release, 5 inhibited, 6 qualifying. |
 | TC_activeReason | 0 no specific fault, 1 brake, 2 invalid wheel, 3 stale wheel, 4 missing wheel, 5 malformed frame, 6 timing, 7 gear lost, 8 shift, 9 invalid demand, 10 protection, 11 repeated faults, 12 low speed, 13 brake unknown, 14 clutch, 15 implausible speeds, 16 out of range, 17 invalid curve. |
 | TC_previewValid / TC_shadowReduction / TC_shadowRetard | Validity, percentage and degrees for the hypothetical response. TC_tcState and TC_tcReason describe the observer. |

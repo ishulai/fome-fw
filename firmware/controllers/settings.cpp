@@ -7,6 +7,7 @@
  */
 
 #include "pch.h"
+#include "config_steps.h"
 
 #if !EFI_UNIT_TEST
 
@@ -554,20 +555,22 @@ void setEngineType(int value) {
 
 void setEngineType(engine_type_e value) {
 	{
+		ConfigChangeLock lock;
+		{
 #if EFI_PROD_CODE
-		chibios_rt::CriticalSectionLocker csl;
+			chibios_rt::CriticalSectionLocker csl;
 #endif // EFI_PROD_CODE
 
-		engineConfiguration->engineType = value;
-		resetConfigurationExt(value);
-		engine->resetEngineSnifferIfInTestMode();
-	}
+			engineConfiguration->engineType = value;
+			resetConfigurationExt(value);
+			engine->resetEngineSnifferIfInTestMode();
+		}
 
 #if EFI_INTERNAL_FLASH
-	// H7 flash operations sleep while the other bank remains executable.
-	// Finish the configuration critical section before entering the driver.
-	writeToFlashNow();
+		// Flash operations may sleep. Keep the page lock but release the system lock.
+		writeToFlashLocked(engine->tcSession.pageRevision());
 #endif // EFI_INTERNAL_FLASH
+	}
 
 	incrementGlobalConfigurationVersion();
 #if !EFI_UNIT_TEST

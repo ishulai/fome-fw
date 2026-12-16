@@ -17,6 +17,9 @@
 #include "tunerstudio.h"
 #include "tunerstudio_io.h"
 #include "config_steps.h"
+#include "configuration_storage.h"
+
+#include <rusefi/crc.h>
 
 #include <functional>
 
@@ -3566,4 +3569,249 @@ TEST(TcV31, PersistenceBoundary) {
 		EXPECT_EQ(rig.last().retard > 0, !EFI_TC_SHADOW_ONLY);
 		EXPECT_EQ(rig.last().cut, 0);
 	}
+}
+
+namespace {
+// Byte-addressable stand-in for the two flash sectors. Run the firmware's
+// record validation, copy selection and write sequencing above the driver.
+class TcPersistence : public ::testing::Test {
+protected:
+	using Mode = TcOperatingMode;
+	using Record = ConfigurationStorage::Record;
+	using Result = ConfigurationStorage::SaveResult;
+	using FlashState = ConfigurationStorage::FlashState;
+	enum class Fault { None, BeforeErase, Torn, SilentCorruption, Replace, AfterWrite };
+
+	static constexpr ConfigurationStorage::Copies pair{0x10000, 0x20000};
+	Record primary{}, backup{}, page{};
+	uint32_t revision = 0;
+	uintptr_t failAt = 0;
+	Fault fault = Fault::None;
+	int writes = 0;
+
+	void prepare(Mode mode) {
+		EngineTestHelper eth(engine_type_e::TEST_ENGINE);
+		Rig rig;
+		memcpy(&primary.persistentConfiguration, config, sizeof(*config));
+		primary.persistentConfiguration.tcOperatingMode = mode;
+		primary.persistentConfiguration.engineConfiguration.vehicleName[0] = 'a';
+		primary.version = FLASH_DATA_VERSION;
+		primary.size = sizeof(primary);
+		primary.value = crc32(&primary.persistentConfiguration, sizeof(*config));
+		memcpy(&backup, &primary, sizeof(backup));
+		memcpy(&page, &primary, sizeof(page));
+		writes = 0;
+	}
+
+	// Recreate the controller, load the surviving engine tune and run real
+	// wheel/brake qualification and a slip episode through the actuator.
+	void restart(Mode expected, bool verified, char marker = 'a') {
+		EngineTestHelper eth(engine_type_e::TEST_ENGINE);
+		Rig rig;
+		configStepsReset();
+		auto& session = engine->tcSession;
+		session.pageChanging();
+		auto loaded = pair.load(*this, page);
+		ASSERT_EQ(loaded.state, FlashState::Ok);
+		ASSERT_EQ(loaded.redundant, verified);
+		memcpy(config, &page.persistentConfiguration, sizeof(*config));
+		ASSERT_EQ(config->tcOperatingMode, expected);
+		ASSERT_EQ(engineConfiguration->vehicleName[0], marker);
+		session.persistenceComplete(session.pageRevision(), loaded.redundant);
+		ASSERT_FALSE(session.generation());
+		configStepsStartupFinished();
+		rig.settle();
+		rig.bite(65, 800);
+		const bool active = verified && expected == Mode::Active && !EFI_TC_SHADOW_ONLY;
+		EXPECT_EQ(session.generation() != 0, active);
+		EXPECT_EQ(rig.maxRetard() > 0, active);
+		EXPECT_EQ(rig.last().cut, 0);
+		auto& log = engine->tractionController;
+		EXPECT_EQ(log.effectiveMode, active ? 2 : expected == Mode::Disabled ? 1 : 0);
+		EXPECT_EQ(log.grantResult == 7, !verified);
+		if (!active) {
+			EXPECT_EQ(rig.maxRequest(0), 0);
+		}
+	}
+
+public:
+	bool current() const {
+		return revision == engine->tcSession.pageRevision();
+	}
+
+	Record& sector(uintptr_t address) {
+		EXPECT_TRUE(address == pair.first || address == pair.second);
+		return address == pair.first ? primary : backup;
+	}
+
+	bool read(uintptr_t address, Record& out) {
+		memcpy(&out, &sector(address), sizeof(out));
+		return true;
+	}
+
+	bool matches(uintptr_t address, const Record& expected) {
+		return memcmp(&sector(address), &expected, sizeof(expected)) == 0;
+	}
+
+	bool write(uintptr_t address, const Record& data) {
+		writes++;
+		auto& target = sector(address);
+		auto failure = address == failAt ? fault : Fault::None;
+		if (failure == Fault::BeforeErase) {
+			return false;
+		}
+		if (failure == Fault::Torn) {
+			memcpy(&target, &data, offsetof(Record, value));
+			target.value = UINT32_MAX;
+			return false;
+		}
+		memcpy(&target, &data, sizeof(target));
+		if (failure == Fault::SilentCorruption) {
+			target.value ^= 1;
+		} else if (failure == Fault::Replace) {
+			engine->tcSession.pageChanging();
+			config->tcOperatingMode = Mode::Disabled;
+		}
+		return failure != Fault::AfterWrite;
+	}
+};
+} // namespace
+
+TEST_F(TcPersistence, MatchingAndConflictingSelections) {
+	for (auto a : {Mode::Active, Mode::Shadow, Mode::Disabled}) {
+		prepare(a);
+		for (auto b : {Mode::Active, Mode::Shadow, Mode::Disabled}) {
+			SCOPED_TRACE(static_cast<int>(a) * 10 + static_cast<int>(b));
+			backup.persistentConfiguration.tcOperatingMode = b;
+			backup.value = crc32(&backup.persistentConfiguration, sizeof(persistent_config_s));
+			restart(a, a == b);
+		}
+	}
+}
+
+TEST_F(TcPersistence, BothActiveWithSameCrcAndDifferentBytes) {
+	prepare(Mode::Active);
+	// These equal-length strings collide under CRC32. A matching mode and
+	// checksum, even with independently validated headers, are insufficient.
+	memcpy(primary.persistentConfiguration.engineConfiguration.vehicleName, "plumless", 9);
+	memcpy(backup.persistentConfiguration.engineConfiguration.vehicleName, "buckeroo", 9);
+	primary.value = crc32(&primary.persistentConfiguration, sizeof(persistent_config_s));
+	backup.value = crc32(&backup.persistentConfiguration, sizeof(persistent_config_s));
+	ASSERT_EQ(primary.value, backup.value);
+	restart(Mode::Active, false, 'p');
+}
+
+TEST_F(TcPersistence, CorruptOrMissingCopy) {
+	for (auto address : {pair.first, pair.second}) {
+		for (int field = 0; field < 4; field++) {
+			prepare(Mode::Active);
+			auto& bad = sector(address);
+			switch (field) {
+				case 0: bad.value ^= 1; break;
+				case 1: bad.size--; break;
+				case 2: bad.version--; break;
+				case 3: bad.persistentConfiguration.engineConfiguration.vehicleName[0] = 'b'; break;
+			}
+			restart(Mode::Active, false);
+		}
+	}
+	prepare(Mode::Active);
+	for (auto second : {uintptr_t(0), pair.first, pair.first + 4}) {
+		const ConfigurationStorage::Copies incomplete{pair.first, second};
+		auto load = incomplete.load(*this, page);
+		EXPECT_EQ(load.state, FlashState::Ok);
+		EXPECT_FALSE(load.redundant);
+	}
+	primary.value ^= 1;
+	backup.value ^= 1;
+	auto load = pair.load(*this, page);
+	EXPECT_EQ(load.state, FlashState::CrcFailed);
+	EXPECT_FALSE(load.redundant);
+	backup.value = UINT32_MAX;
+	EXPECT_EQ(pair.load(*this, page).state, FlashState::BlankChip);
+}
+
+TEST_F(TcPersistence, InterruptedSavesAndPowerCycles) {
+	for (auto from : {Mode::Shadow, Mode::Disabled, Mode::Active}) {
+		for (auto to : {Mode::Shadow, Mode::Disabled, Mode::Active}) {
+			if (from != Mode::Active && to != Mode::Active) {
+				continue;
+			}
+			for (auto which : {pair.first, pair.second}) {
+				for (auto issue : {Fault::BeforeErase, Fault::Torn, Fault::SilentCorruption, Fault::Replace,
+								   Fault::AfterWrite, Fault::None}) {
+					SCOPED_TRACE(::testing::Message() << int(from) << "->" << int(to) << " @" << which
+													 << " fault=" << int(issue));
+					prepare(from);
+					failAt = which;
+					fault = issue;
+					{
+						EngineTestHelper eth(engine_type_e::TEST_ENGINE);
+						Rig rig;
+						auto& session = engine->tcSession;
+						session.pageChanging();
+						page.persistentConfiguration.tcOperatingMode = to;
+						page.persistentConfiguration.engineConfiguration.vehicleName[0] = 'b';
+						memcpy(config, &page.persistentConfiguration, sizeof(*config));
+						onBurnRequest();
+						revision = session.pageRevision();
+						session.persistenceStarted(revision);
+						auto result = pair.save(*this, page);
+						bool firstFailed = issue != Fault::None && which == pair.first;
+						EXPECT_EQ(writes, firstFailed ? 1 : 2);
+						EXPECT_EQ(result, issue == Fault::None ? Result::Redundant
+															   : firstFailed ? Result::FailedFirst : Result::FailedSecond);
+						session.persistenceComplete(revision, result == Result::Redundant);
+						rig.settle();
+						rig.bite(65, 800);
+						bool active = issue == Fault::None && to == Mode::Active && !EFI_TC_SHADOW_ONLY;
+						EXPECT_EQ(rig.maxRetard() > 0, active);
+						EXPECT_EQ(session.generation() != 0, active);
+						EXPECT_EQ(engine->tractionController.grantResult == 7, issue != Fault::None);
+					}
+
+					// Decide expected recovery from bytes reaching each sector,
+					// independently of the return value of the write operation.
+					bool completed = issue == Fault::None || issue == Fault::Replace || issue == Fault::AfterWrite;
+					bool newPair = issue == Fault::None || (which == pair.second && completed);
+					bool oldPair = which == pair.first && issue == Fault::BeforeErase;
+					bool newPrimary = which == pair.second || completed;
+					restart(newPrimary ? to : from, oldPair || newPair, newPrimary ? 'b' : 'a');
+				}
+			}
+		}
+	}
+}
+
+TEST_F(TcPersistence, FailedRetryRevokesAndRepairRequalifies) {
+	EngineTestHelper eth(engine_type_e::TEST_ENGINE);
+	Rig rig;
+	auto& session = engine->tcSession;
+	rig.settle();
+	rig.bite(65, 800);
+	ASSERT_EQ(rig.last().retard > 0, !EFI_TC_SHADOW_ONLY);
+	session.persistenceStarted(session.pageRevision());
+	auto& actuator = engine->torqueReductionController;
+	EXPECT_EQ(actuator.update(), 0);
+	EXPECT_FALSE(session.generation());
+	rig.run(500);
+	EXPECT_EQ(rig.last().retard, 0);
+	EXPECT_EQ(engine->tractionController.grantResult, 7);
+	session.persistenceComplete(session.pageRevision(), false);
+	onBurnRequest();
+	rig.run(500);
+	EXPECT_EQ(rig.last().retard, 0);
+	EXPECT_EQ(engine->tractionController.grantResult, 7);
+
+	// An independent limit remains effective despite the TC inhibit.
+	actuator.setReductionRequest(0.5f);
+	EXPECT_FLOAT_EQ(actuator.update(), stRetard(0.5f));
+	EXPECT_EQ(actuator.getConsumedTractionRequest(), 0);
+	actuator.setReductionRequest(0);
+	session.persistenceComplete(session.pageRevision(), true);
+	rig.run(100);
+	EXPECT_EQ(rig.last().retard, 0);
+	rig.run(600);
+	EXPECT_EQ(rig.last().retard > 0, !EFI_TC_SHADOW_ONLY);
+	EXPECT_NE(engine->tractionController.grantResult, 7);
 }

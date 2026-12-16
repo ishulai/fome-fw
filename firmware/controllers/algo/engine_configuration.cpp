@@ -544,7 +544,7 @@ void loadConfiguration() {
 	if (IGNORE_FLASH_CONFIGURATION) {
 		engineConfiguration->engineType = engine_type_e::DEFAULT_ENGINE_TYPE;
 		resetConfigurationExt(engineConfiguration->engineType);
-		writeToFlashNow();
+		writeToFlashLocked(engine->tcSession.pageRevision());
 	} else {
 		// this call reads configuration from flash memory or sets default configuration
 		// if flash state does not look right.

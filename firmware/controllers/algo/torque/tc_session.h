@@ -23,7 +23,7 @@ private:
 
 class TcSession {
 public:
-	enum class Stop : uint8_t { Reset, Operator, Config, Source, Profile, Latch, Sync, Overlap };
+	enum class Stop : uint8_t { Reset, Operator, Config, Source, Profile, Latch, Sync, Overlap, Storage };
 	void revoke(Stop why);
 	uint32_t generation() const;
 	bool check();
@@ -32,7 +32,9 @@ public:
 	static bool observing();
 	void pageChanging();
 	uint32_t pageRevision() const;
-	void persistenceComplete(uint32_t revision, bool success);
+	void persistenceStarted(uint32_t revision);
+	// True only for a verified pair of identical configuration records.
+	void persistenceComplete(uint32_t revision, bool redundant);
 	void configurationApplied(bool rebootRequired);
 	// Called only by the serialized producer, never by the actuator.
 	void updateMode();
@@ -42,6 +44,7 @@ private:
 	bool m_savedActive = false;
 	bool m_applied = false;
 	bool m_valid = false;
+	bool m_storageFault = false;
 	uint32_t m_epoch = 1;
 	uint32_t m_generation = 0;
 	bool m_latched = false;

@@ -18,6 +18,8 @@ void initFlash();
  * running so we postpone the write until the engine is stopped.
  */
 void writeToFlashNow();
+// Startup, preset changes and deferred burns already hold ConfigChangeLock.
+void writeToFlashLocked(uint32_t revision);
 void setNeedToWriteConfiguration(uint32_t revision);
 /**
  * @return true if an flash write is pending

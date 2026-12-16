@@ -34,7 +34,7 @@ Require no consumed deficit increase on fault, zero at expiry and no release cre
 
 ## Operating modes
 
-Run TcV3 and TcV31 with the active-capable host profile. Check startup, invalid calibration, unburned edits, superseded saves, an apply without persistence and a save without application. Verify revocation at consumption and independent requalification of wheels and brake. On the target, distinguish an acknowledged Burn from successful storage. Use isolated offline fixtures for interrupted-copy and fallback tests.
+Run TcV3, TcV31 and TcPersistence with the active-capable host profile. Check startup, invalid calibration, unburned edits, superseded saves, an apply without persistence and a save without application. Verify revocation at consumption and independent requalification of wheels and brake. On the target, distinguish an acknowledged Burn from successful storage. Use isolated offline fixtures for interrupted-copy and fallback tests. Verify both write orders of mode changes, ordinary edits, corruption, failed readback and storage replacement during a save. Check the recovered engine settings, effective mode, storage diagnostic and actuator under sustained slip after each restart.
 
 ## Comparing results
 
