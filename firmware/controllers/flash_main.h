@@ -18,7 +18,7 @@ void initFlash();
  * running so we postpone the write until the engine is stopped.
  */
 void writeToFlashNow();
-void setNeedToWriteConfiguration();
+void setNeedToWriteConfiguration(uint32_t revision);
 /**
  * @return true if an flash write is pending
  */

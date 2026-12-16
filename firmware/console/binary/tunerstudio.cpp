@@ -132,6 +132,7 @@ void TunerStudio::handleWriteChunkCommand(TsChannelBase* tsChannel, uint16_t off
 		// Skip the write if a preset was just loaded - we don't want to overwrite it
 		if (!rebootForPresetPending) {
 			uint8_t* addr = (uint8_t*)(getWorkingPageAddr() + offset);
+			engine->tcSession.pageChanging();
 			memcpy(addr, content, count);
 		}
 		// Force any board configuration options that humans shouldn't be able to change
@@ -182,10 +183,11 @@ void TunerStudio::handlePageReadCommand(TsChannelBase* tsChannel, uint16_t offse
 
 void requestBurn() {
 #if !EFI_UNIT_TEST
+	[[maybe_unused]] const auto revision = engine->tcSession.pageRevision();
 	onBurnRequest();
 
 #if EFI_INTERNAL_FLASH
-	setNeedToWriteConfiguration();
+	setNeedToWriteConfiguration(revision);
 #endif
 #endif // !EFI_UNIT_TEST
 }

@@ -889,6 +889,7 @@ void configureRusefiLuaHooks(lua_State* l) {
 		auto propertyName = luaL_checklstring(l2, 1, nullptr);
 		auto value = luaL_checknumber(l2, 2);
 		auto incrementVersion = lua_toboolean(l2, 3);
+		engine->tcSession.pageChanging();
 		setConfigValueByName(propertyName, value);
 		if (incrementVersion) {
 			incrementGlobalConfigurationVersion();

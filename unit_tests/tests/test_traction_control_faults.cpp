@@ -3414,3 +3414,156 @@ TEST(TcActive, InterruptedStartupEvidence) {
 	EXPECT_EQ(engine->tcSession.generation() != 0, !EFI_TC_SHADOW_ONLY);
 	EXPECT_EQ(stConsume(), 0);
 }
+
+TEST(TcV3, TunerStudioModeWriteAndBurn) {
+	EngineTestHelper eth(engine_type_e::TEST_ENGINE);
+	Rig r(DrivenSlipMode::Average, false);
+	engineConfiguration->enableTractionControl = false;
+	::testing::NiceMock<MockTsChannel> channel;
+	TunerStudio ts;
+	auto select = [&](uint8_t value) {
+		ts.handleWriteChunkCommand(&channel, offsetof(persistent_config_s, tcOperatingMode), 1, &value);
+		EXPECT_EQ(static_cast<uint8_t>(config->tcOperatingMode), value);
+		EXPECT_EQ(engine->torqueReductionController.update(), 0);
+		EXPECT_FALSE(engine->tcSession.generation());
+	};
+	auto& log = engine->tractionController;
+	r.settle();
+	r.bite(65, 800);
+	EXPECT_GT((float)log.shadowRetard, 0);
+	EXPECT_EQ(r.last().retard, 0);
+	select(2);
+	r.run(400);
+	EXPECT_EQ(log.selectedMode, 2);
+	EXPECT_EQ(log.effectiveMode, 0);
+	EXPECT_EQ(r.last().retard, 0);
+	onBurnRequest();
+	engine->tcSession.persistenceComplete(engine->tcSession.pageRevision(), true);
+	r.run(100);
+	EXPECT_EQ(r.last().retard, 0);
+	r.run(600);
+	EXPECT_EQ(log.effectiveMode, EFI_TC_SHADOW_ONLY ? 0 : 2);
+	EXPECT_EQ(log.intervening, !EFI_TC_SHADOW_ONLY);
+	EXPECT_EQ(r.last().retard > 0, !EFI_TC_SHADOW_ONLY);
+	EXPECT_EQ(r.last().cut, 0);
+	select(1);
+	r.run(20);
+	EXPECT_EQ(log.effectiveMode, 1);
+	EXPECT_FALSE(log.previewValid);
+	EXPECT_FALSE(log.intervening);
+	onBurnRequest();
+	select(255);
+	onBurnRequest();
+	r.run(400);
+	EXPECT_EQ(log.grantResult, 5);
+	EXPECT_EQ(log.effectiveMode, 1);
+	EXPECT_EQ(r.last().retard, 0);
+}
+
+TEST(TcV3, InvalidCalibrationCannotAct) {
+	for (int i = 0; i < 16; i++) {
+		SCOPED_TRACE(i);
+		EngineTestHelper eth(engine_type_e::TEST_ENGINE);
+		Rig r;
+		auto& c = *engineConfiguration;
+		switch (i) {
+			case 0: c.tractionControl.slipPid.pFactor = NAN; break;
+			case 1: c.tractionControl.slipPid.maxValue = 0; break;
+			case 2: c.driveWheelRevPerKm = 0; break;
+			case 3: c.tractionControl.minimumSpeed = 101; break;
+			case 4: config->slipTargetSpeedBins[2] = 0; break;
+			case 5: config->slipTargetTrimBins[1] = 0; break;
+			case 6: config->slipTargetTable[0][0] = 25.5f; break;
+			case 7: config->torqueReductionAllowSparkCut = true; break;
+			case 8: c.tractionControl.drivenAxleIsFront = true; break;
+			case 9: config->torqueReductionRetard[2] = -1; break;
+			case 10: c.canVssScaling = 2; break;
+			case 11: c.tractionControl.drivenSlipMode = static_cast<DrivenSlipMode>(3); break;
+			case 12: c.tractionControl.slipPid.dFactor = -1; break;
+			case 13: c.finalGearRatio = 0; break;
+			case 14: config->luaScript[0] = ' '; break;
+			case 15: c.brakePedalPin = Gpio::Invalid; break;
+		}
+		incrementGlobalConfigurationVersion();
+		r.settle();
+		r.bite(65, 400);
+		EXPECT_FALSE(engine->tcSession.generation());
+		EXPECT_EQ(engine->tractionController.grantResult, EFI_TC_SHADOW_ONLY ? 6 : 5);
+		for (auto& tick : r.ticks) {
+			EXPECT_EQ(tick.retard, 0);
+			EXPECT_EQ(tick.cut, 0);
+		}
+	}
+}
+
+TEST(TcV3, BootAndOrdinaryEditRequalify) {
+	for (int boot = 0; boot < 2; boot++) {
+		EngineTestHelper eth(engine_type_e::TEST_ENGINE);
+		Rig r;
+		configStepsReset();
+		r.settle();
+		r.bite(65, 400);
+		EXPECT_EQ(r.last().retard, 0);
+		configStepsStartupFinished();
+		r.run(100);
+		EXPECT_EQ(r.last().retard, 0);
+		r.run(600);
+		EXPECT_EQ(r.last().retard > 0, !EFI_TC_SHADOW_ONLY);
+		engineConfiguration->injector.flow = 1000;
+		onBurnRequest();
+		EXPECT_EQ(engine->torqueReductionController.update(), 0);
+		r.run(100);
+		EXPECT_EQ(r.last().retard, 0);
+		r.run(600);
+		EXPECT_EQ(r.last().retard > 0, !EFI_TC_SHADOW_ONLY);
+	}
+}
+
+TEST(TcV31, PersistenceBoundary) {
+	for (uint8_t passive : {0, 1}) {
+		EngineTestHelper eth(engine_type_e::TEST_ENGINE);
+		Rig rig;
+		TunerStudio ts;
+		::testing::NiceMock<MockTsChannel> channel;
+		auto& session = engine->tcSession;
+		auto select = [&](uint8_t value) {
+			ts.handleWriteChunkCommand(&channel, offsetof(persistent_config_s, tcOperatingMode), 1, &value);
+			EXPECT_EQ(engine->torqueReductionController.update(), 0);
+			EXPECT_FALSE(session.generation());
+		};
+		auto inhibited = [&] {
+			int start = rig.now();
+			rig.run(500);
+			EXPECT_FALSE(session.generation());
+			EXPECT_EQ(rig.maxRequest(start), 0);
+			EXPECT_EQ(rig.last().retard, 0);
+		};
+		rig.settle();
+		rig.bite(65, 800);
+		ASSERT_EQ(rig.last().retard > 0, !EFI_TC_SHADOW_ONLY);
+		select(passive);
+		inhibited();
+		select(2);
+		incrementGlobalConfigurationVersion(); // console set or emulator change
+		inhibited();
+		onBurnRequest(); // acknowledged, deferred or interrupted
+		inhibited();
+		auto pending = session.pageRevision();
+		session.persistenceComplete(pending, false);
+		incrementGlobalConfigurationVersion();
+		inhibited();
+		// Partial sync omitting mode, then a stale completion and a fresh automatic burn.
+		uint8_t byte = *reinterpret_cast<uint8_t*>(config);
+		ts.handleWriteChunkCommand(&channel, 0, 1, &byte);
+		EXPECT_NE(session.pageRevision(), pending);
+		session.persistenceComplete(pending, true);
+		onBurnRequest();
+		inhibited();
+		session.persistenceComplete(session.pageRevision(), true);
+		rig.run(100);
+		EXPECT_EQ(rig.last().retard, 0);
+		rig.run(600);
+		EXPECT_EQ(rig.last().retard > 0, !EFI_TC_SHADOW_ONLY);
+		EXPECT_EQ(rig.last().cut, 0);
+	}
+}

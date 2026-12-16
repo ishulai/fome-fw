@@ -41,6 +41,7 @@ or
  - Log maximum fast callback duration, start interval and the MainLoop stack fill margin.
  - An invalid torque reduction curve now warns and inhibits native reduction without preventing engine startup.
  - Traction control state, fault reason, wheel speed age and fault count log channels.
+ - Select Shadow, Disabled or Active in Traction control. Active permits ignition retard after sensor qualification on every start, including after importing an Active tune. The previous Enable checkbox is ignored.
 
 ### Fixed
  - Mark the shared BusFault entry as a Thumb function on Cortex-M7.
@@ -57,6 +58,7 @@ or
  - Torque reduction logs now show the correctly scaled spark skip command and a separate request indicator, including commands below the percentage resolution. These are not measured skips.
  - Invalid air and torque inputs now clear native reduction and park the torque model's throttle request.
  - Disabling native traction control clears its pending intervention. Independent engine limits retain their own authority.
+ - Selecting Active traction control now waits for a successful save. Unrelated configuration changes cannot activate an unsaved selection.
 
 ## December 2026 Release
 

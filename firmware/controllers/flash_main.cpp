@@ -13,6 +13,7 @@
 
 #include "mpu_util.h"
 #include "flash_main.h"
+#include "config_steps.h"
 #include "eficonsole.h"
 
 #include "flash_int.h"
@@ -25,6 +26,8 @@
 #include "runtime_state.h"
 
 static bool needToWriteConfiguration = false;
+static uint32_t pendingRevision;
+static void writePending();
 
 /**
  * https://sourceforge.net/p/rusefi/tickets/335/
@@ -50,7 +53,7 @@ static void flashWriteThread(void*) {
 		flashWriteSemaphore.wait();
 
 		// Do the actual flash write operation
-		writeToFlashNow();
+		writePending();
 	}
 }
 #endif // EFI_FLASH_WRITE_THREAD
@@ -62,7 +65,13 @@ uint32_t getFlashWriteSequence() {
 	return flashWriteSequence;
 }
 
-void setNeedToWriteConfiguration() {
+void setNeedToWriteConfiguration(uint32_t revision) {
+	ConfigChangeLock lock;
+	if (revision != engine->tcSession.pageRevision()) {
+		efiPrintf("Page changed during burn, burn again");
+		return;
+	}
+	pendingRevision = revision;
 	efiPrintf("Scheduling configuration write");
 	needToWriteConfiguration = true;
 
@@ -78,6 +87,21 @@ bool getNeedToWriteConfiguration() {
 	return needToWriteConfiguration;
 }
 
+// A delayed burn must never save a later, unburned selection. Keep TS writes
+// serialized with the actual copy, including on dual-bank targets.
+static void writePending() {
+	ConfigChangeLock lock;
+	if (!needToWriteConfiguration) {
+		return;
+	}
+	if (pendingRevision != engine->tcSession.pageRevision()) {
+		needToWriteConfiguration = false;
+		efiPrintf("Page changed before flash write, burn again");
+		return;
+	}
+	writeToFlashNow();
+}
+
 void writeToFlashIfPending() {
 	// with a flash write thread, the schedule happens directly from
 	// setNeedToWriteConfiguration, so there's nothing to do here
@@ -87,7 +111,7 @@ void writeToFlashIfPending() {
 
 	// The write stalls the CPU, so no sensor updates: that time doesn't count towards their readings' age
 	Sensor::inhibitTimeouts(true);
-	writeToFlashNow();
+	writePending();
 	Sensor::inhibitTimeouts(false);
 }
 
@@ -124,6 +148,7 @@ static chibios_rt::Mutex flashWriteMutex;
 void writeToFlashNow() {
 	chibios_rt::MutexLocker lock(flashWriteMutex);
 
+	const auto revision = engine->tcSession.pageRevision();
 	engine->configBurnTimer.reset();
 	bool isSuccess = false;
 
@@ -161,9 +186,10 @@ void writeToFlashNow() {
 	flashWriteSequence = flashWriteSequence + 1;
 
 	// handle success/failure
-	isSuccess = (result1 == FLASH_RETURN_SUCCESS) && (result2 == FLASH_RETURN_SUCCESS);
+	isSuccess = getFlashAddrFirstCopy() && (result1 == FLASH_RETURN_SUCCESS) && (result2 == FLASH_RETURN_SUCCESS);
 #endif
 
+	engine->tcSession.persistenceComplete(revision, isSuccess);
 	if (isSuccess) {
 		efiPrintf("FLASH_SUCCESS");
 	} else {
@@ -253,6 +279,9 @@ static FlashState readConfiguration() {
 }
 
 void readFromFlash() {
+	chibios_rt::MutexLocker lock(flashWriteMutex);
+	engine->tcSession.pageChanging();
+	const auto revision = engine->tcSession.pageRevision();
 	FlashState result = readConfiguration();
 
 	switch (result) {
@@ -273,6 +302,7 @@ void readFromFlash() {
 		case FlashState::Ok:
 			// At this point we know that CRC and version number is what we expect. Safe to assume it's a valid
 			// configuration.
+			engine->tcSession.persistenceComplete(revision, true);
 			efiPrintf("Read valid configuration from flash!");
 			break;
 	}
@@ -283,7 +313,10 @@ void readFromFlash() {
 }
 
 static void readConfigCommand() {
-	readFromFlash();
+	{
+		ConfigChangeLock lock;
+		readFromFlash();
+	}
 
 	// Apply it, like a burn would
 	incrementGlobalConfigurationVersion();

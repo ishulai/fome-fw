@@ -561,6 +561,7 @@ void loadConfiguration() {
 }
 
 void resetConfigurationExt(configuration_callback_t boardCallback, engine_type_e engineType) {
+	engine->tcSession.pageChanging();
 	enginePins.reset(); // that's mostly important for functional tests
 	/**
 	 * Let's apply global defaults first

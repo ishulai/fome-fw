@@ -25,3 +25,9 @@ Require at least five distinct good wheel frames over 100 ms in one gear. A samp
 ## Fast callback ownership
 
 MainLoop and trigger callbacks share one nonblocking owner. An overlapping entry revokes authority, marks the current pass interrupted and returns without queuing another pass. Sync loss, decoding errors and source changes invalidate pending authority. Verify first-pass freshness, latency and physical stack margins on the target before relying on the controller.
+
+## Saved authority
+
+The operating mode occupies one previously unused byte. A write invalidates the current generation before mutation, including an identical write. Page revisions bind delayed saves to the page that requested them. Recheck the revision on dispatch. A new edit can cancel an ordinary queued burn too. Apply and save are distinct events.
+
+A valid flash load or successful current-revision persistence can supply saved Active evidence. Configuration application then needs a supported profile and a fresh qualification interval. After failed persistence a valid primary copy may still win at restart. A previously saved choice can survive an unsaved deactivation. Treat an uncertain save as potentially Active.
