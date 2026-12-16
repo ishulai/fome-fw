@@ -102,8 +102,24 @@ private:
 #define CAN_SID(f) ((f).std.SID)
 #define CAN_EID(f) ((f).ext.EID)
 #define CAN_ID(f) ((f).common.XTD ? CAN_EID(f) : CAN_SID(f))
+#define CAN_ISX(f) ((f).common.XTD)
+#define CAN_ISRTR(f) ((f).common.RTR)
 #else
 #define CAN_SID(f) ((f).SID)
 #define CAN_EID(f) ((f).EID)
 #define CAN_ID(f) ((f).IDE ? CAN_EID(f) : CAN_SID(f))
+#define CAN_ISX(f) ((f).IDE)
+#define CAN_ISRTR(f) ((f).RTR)
 #endif
+
+// Whether a frame has this standard (11 bit) identifier. The standard and extended identifiers share storage, so
+// CAN_SID() of an extended frame reads part of its EID: comparing CAN_SID() alone would match extended frames too.
+inline bool isStandardFrame(const CANRxFrame& frame, uint32_t sid) {
+	return !CAN_ISX(frame) && CAN_SID(frame) == sid;
+}
+
+// Whether a frame is a data frame carrying at least the given number of bytes: the buffer past its DLC isn't part
+// of the frame. A DLC above 8 isn't a classic CAN frame, which is what a fixed layout of up to 8 bytes describes.
+inline bool hasDataBytes(const CANRxFrame& frame, uint8_t length) {
+	return !CAN_ISRTR(frame) && frame.DLC >= length && frame.DLC <= 8;
+}

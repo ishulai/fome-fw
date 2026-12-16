@@ -169,17 +169,29 @@ static void decodeE90AccelLonLowRes(const CANRxFrame& frame, efitick_t nowNt) {
 }
 
 static void tryDecodeCanImuE90(const CANRxFrame& frame) {
+	// An extended ID frame can share CAN_SID() with these, but isn't one of them
+	if (CAN_ISX(frame)) {
+		return;
+	}
+
 	auto nowNt = getTimeNowNt();
 
+	// Each needs the bytes up to its last signal
 	switch (CAN_SID(frame)) {
 		case E90_DSC_DYNAMICS_CANID:
-			decodeE90Dynamics(frame, nowNt);
+			if (hasDataBytes(frame, 7)) {
+				decodeE90Dynamics(frame, nowNt);
+			}
 			break;
 		case E90_DSC_ACCEL_LON_CANID:
-			decodeE90AccelLon(frame, nowNt);
+			if (hasDataBytes(frame, 4)) {
+				decodeE90AccelLon(frame, nowNt);
+			}
 			break;
 		case E90_DSC_ACCEL_LON_LORES_CANID:
-			decodeE90AccelLonLowRes(frame, nowNt);
+			if (hasDataBytes(frame, 5)) {
+				decodeE90AccelLonLowRes(frame, nowNt);
+			}
 			break;
 	}
 }
@@ -305,6 +317,13 @@ void startCanImu(bool /*isStartup*/) {
 	if (imuRegistered || !isCanImuWanted()) {
 		return;
 	}
+
+	// Nothing from before a restart counts: a value from then would otherwise read as valid until it times out
+	accelLat.invalidate();
+	accelLon.invalidate();
+	accelVert.invalidate();
+	yawRate.invalidate();
+	e90AccelLonTimer.init();
 
 	accelLat.Register();
 	accelLon.Register();

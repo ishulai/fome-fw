@@ -86,11 +86,12 @@ static constexpr ConfigStep configSteps[] = {
 
 #if EFI_CAN_SUPPORT
 		{"CAN", BootPhase::Hardware, ApplyWhen::RebootOnly, nullptr, startCan, canNeedsReboot},
+#endif // EFI_CAN_SUPPORT
+
 		// Registers vehicle speed like the wired VSS in "sensors" does. Being earlier in the list, it stops
 		// after and starts before the sensors, so either can hand vehicle speed to the other in one burn.
 		{"CAN VSS", BootPhase::Hardware, ApplyWhen::Immediately, stopCanVss, startCanVss, nullptr},
 		{"CAN IMU", BootPhase::Hardware, ApplyWhen::Immediately, stopCanImu, startCanImu, nullptr},
-#endif // EFI_CAN_SUPPORT
 
 		// Controller phase: commonInitEngineController()
 		{"sensors",

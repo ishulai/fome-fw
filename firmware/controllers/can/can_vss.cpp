@@ -9,11 +9,27 @@
 
 #include "pch.h"
 
-#if EFI_CAN_SUPPORT
-#include "can.h"
+#include "can_vss.h"
 #include "rate_sensor.h"
 
 static bool isInit = false;
+
+static uint32_t malformedFrames = 0;
+
+// Whether this is the frame a decoder wants: its standard ID, with at least the bytes the decoder reads. One with
+// the ID but not the shape is malformed, and decoding it would read bytes that aren't in it.
+static bool isFrame(const CANRxFrame& frame, uint32_t sid, uint8_t length) {
+	if (!isStandardFrame(frame, sid)) {
+		return false;
+	}
+
+	if (!hasDataBytes(frame, length)) {
+		malformedFrames++;
+		return false;
+	}
+
+	return true;
+}
 
 static int getTwoBytesLsb(const CANRxFrame& frame, int index) {
 	uint8_t low = frame.data8[index];
@@ -45,7 +61,7 @@ expected<float> processBMW_e46(const CANRxFrame& frame) {
 
 expected<float> processBMW_e90Vss(const CANRxFrame& frame) {
 	// BMW E90 ABS speed frame (not wheel speeds, vehicle speed)
-	if (CAN_SID(frame) != 0x1A0) {
+	if (!isFrame(frame, 0x1A0, 2)) {
 		return unexpected;
 	}
 
@@ -119,35 +135,37 @@ expected<float> tryDecodeVss(can_vss_nbc_e type, const CANRxFrame& frame) {
 	}
 }
 
+// A wheel speed frame: each wheel is valid or not on its own
 struct WssResult {
-	float lf;
-	float rf;
-	float lr;
-	float rr;
+	SensorResult lf;
+	SensorResult rf;
+	SensorResult lr;
+	SensorResult rr;
 };
 
-static int16_t E90WssRaw(const CANRxFrame& frame, int index) {
-	return static_cast<int16_t>(frame.data8[index] | (frame.data8[index + 1] << 8));
+// WheelSpeed{FL,FR,RL,RR}, signed 16 bit little endian, 0.0625 kph per LSB
+static SensorResult E90Wss(const CANRxFrame& frame, int index) {
+	int16_t raw = static_cast<int16_t>(frame.data8[index] | (frame.data8[index + 1] << 8));
+
+	// The DBC range is +-300kph, anything outside that (ie 0x8000) signals an invalid wheel. That says nothing
+	// about the other wheels. Zero is a real speed: a stopped, locked or airborne wheel.
+	if (raw > 4800) {
+		return UnexpectedCode::High;
+	}
+	if (raw < -4800) {
+		return UnexpectedCode::Low;
+	}
+
+	return raw * 0.0625f;
 }
 
 static expected<WssResult> processBMW_e90Wss(const CANRxFrame& frame) {
 	// E90 Wheel speed frame
-	if (CAN_SID(frame) != 0x0ce) {
+	if (!isFrame(frame, 0x0ce, 8)) {
 		return unexpected;
 	}
 
-	// WheelSpeed{FL,FR,RL,RR}, signed 16 bit, 0.0625 kph per LSB
-	int16_t raw[4];
-	for (int i = 0; i < 4; i++) {
-		raw[i] = E90WssRaw(frame, 2 * i);
-
-		// The DBC range is +-300kph, anything outside that (ie 0x8000) signals an invalid wheel
-		if (raw[i] > 4800 || raw[i] < -4800) {
-			return unexpected;
-		}
-	}
-
-	return WssResult{raw[0] * 0.0625f, raw[1] * 0.0625f, raw[2] * 0.0625f, raw[3] * 0.0625f};
+	return WssResult{E90Wss(frame, 0), E90Wss(frame, 2), E90Wss(frame, 4), E90Wss(frame, 6)};
 }
 
 static constexpr float NcWss(uint16_t data) {
@@ -195,9 +213,9 @@ static expected<WssResult> tryDecodeWss(can_vss_nbc_e type, const CANRxFrame& fr
 	}
 }
 
-static expected<bool> processBMW_e90Brake(const CANRxFrame& frame) {
+static expected<CanBrakeStatus> processBMW_e90Brake(const CANRxFrame& frame) {
 	// E90 MK60e5 brake status frame
-	if (CAN_SID(frame) != 0x19E) {
+	if (!isFrame(frame, 0x19E, 6)) {
 		return unexpected;
 	}
 
@@ -210,17 +228,17 @@ static expected<bool> processBMW_e90Brake(const CANRxFrame& frame) {
 	// says the BLS is invalid.
 	switch ((frame.data8[5] >> 6) & 0x03) {
 		case 1:
-			return true;
+			return CanBrakeStatus::On;
 		case 0:
 		case 3:
 			// The switch is valid and off, which is all a hardwired brake switch would tell us
-			return false;
+			return CanBrakeStatus::Off;
 		default:
-			return unexpected;
+			return CanBrakeStatus::Invalid;
 	}
 }
 
-static expected<bool> processMk100UhpBrake(const CANRxFrame& frame) {
+static expected<CanBrakeStatus> processMk100UhpBrake(const CANRxFrame& frame) {
 	// MK 100 UHP brake pressure/pedal frame
 	if (CAN_SID(frame) != UHP_04_CANID) {
 		return unexpected;
@@ -228,14 +246,14 @@ static expected<bool> processMk100UhpBrake(const CANRxFrame& frame) {
 
 	// bit 6: UHP_DrvBraking_Qf, set means the module can't tell whether the driver is braking
 	if (frame.data8[0] & 0x40) {
-		return unexpected;
+		return CanBrakeStatus::Invalid;
 	}
 
 	// bit 0: UHP_DrvBraking
-	return (frame.data8[0] & 0x01) != 0;
+	return (frame.data8[0] & 0x01) ? CanBrakeStatus::On : CanBrakeStatus::Off;
 }
 
-static expected<bool> tryDecodeBrake(can_vss_nbc_e type, const CANRxFrame& frame) {
+static expected<CanBrakeStatus> tryDecodeBrake(can_vss_nbc_e type, const CANRxFrame& frame) {
 	switch (type) {
 		case BMW_e90:
 			return processBMW_e90Brake(frame);
@@ -254,16 +272,69 @@ static RateSensor<StoredValueSensor> wssRf(wheelRateInterval, SensorType::WheelS
 static RateSensor<StoredValueSensor> wssLr(wheelRateInterval, SensorType::WheelSpeedLR, MS2NT(500));
 static RateSensor<StoredValueSensor> wssRr(wheelRateInterval, SensorType::WheelSpeedRR, MS2NT(500));
 
+// Same timeout as the speed sensors above
+static constexpr float brakeTimeoutMs = 500;
+
+// The last valid verdict, and when it came
 static bool brakeSwitchState = false;
 static Timer brakeSwitchTimer;
 
+// What the last brake status frame said, valid or not, and when it came
+static CanBrakeStatus brakeStatus = CanBrakeStatus::NeverReceived;
+static Timer brakeStatusTimer;
+
 expected<bool> getCanBrakePedalState() {
-	// Same timeout as the speed sensors above
-	if (brakeSwitchTimer.hasElapsedMs(500)) {
+	if (!isInit || brakeSwitchTimer.hasElapsedMs(brakeTimeoutMs)) {
 		return unexpected;
 	}
 
 	return brakeSwitchState;
+}
+
+CanBrakeStatus getCanBrakeStatus() {
+	if (!isInit || brakeStatus == CanBrakeStatus::NeverReceived) {
+		return CanBrakeStatus::NeverReceived;
+	}
+
+	if (brakeStatusTimer.hasElapsedMs(brakeTimeoutMs)) {
+		return CanBrakeStatus::Timeout;
+	}
+
+	return brakeStatus;
+}
+
+uint32_t getCanVssMalformedFrameCount() {
+	return malformedFrames;
+}
+
+static void setOrInvalidate(StoredValueSensor& sensor, SensorResult value, efitick_t nowNt) {
+	if (value) {
+		sensor.setValidValue(value.Value, nowNt);
+	} else {
+		// Straight away, rather than leaving the last value to time out
+		sensor.invalidate(value.Code);
+	}
+}
+
+static SensorResult scaled(SensorResult value) {
+	if (!value) {
+		return value;
+	}
+
+	return value.Value * engineConfiguration->canVssScaling;
+}
+
+// The mean of two wheels, invalid if either is: one wheel alone isn't an axle's speed in a corner or with an open
+// diff, so vehicle speed (and gear detection with it) doesn't silently switch to it
+static SensorResult average(SensorResult a, SensorResult b) {
+	if (!a) {
+		return a;
+	}
+	if (!b) {
+		return b;
+	}
+
+	return (a.Value + b.Value) / 2;
 }
 
 void processCanRxVss(const CANRxFrame& frame, efitick_t nowNt) {
@@ -279,32 +350,38 @@ void processCanRxVss(const CANRxFrame& frame, efitick_t nowNt) {
 	}
 
 	if (auto brake = tryDecodeBrake(type, frame)) {
-		brakeSwitchState = brake.Value;
-		brakeSwitchTimer.reset(nowNt);
+		brakeStatus = brake.Value;
+		brakeStatusTimer.reset(nowNt);
+
+		// A frame saying the module doesn't know leaves the last verdict to time out
+		if (brake.Value != CanBrakeStatus::Invalid) {
+			brakeSwitchState = brake.Value == CanBrakeStatus::On;
+			brakeSwitchTimer.reset(nowNt);
+		}
 	}
 
 	if (auto wss = tryDecodeWss(type, frame)) {
-		float lf = wss.Value.lf * engineConfiguration->canVssScaling;
-		float rf = wss.Value.rf * engineConfiguration->canVssScaling;
-		float lr = wss.Value.lr * engineConfiguration->canVssScaling;
-		float rr = wss.Value.rr * engineConfiguration->canVssScaling;
-		wssLf.setValidValue(lf, nowNt);
-		wssRf.setValidValue(rf, nowNt);
-		wssLr.setValidValue(lr, nowNt);
-		wssRr.setValidValue(rr, nowNt);
+		auto lf = scaled(wss.Value.lf);
+		auto rf = scaled(wss.Value.rf);
+		auto lr = scaled(wss.Value.lr);
+		auto rr = scaled(wss.Value.rr);
+		setOrInvalidate(wssLf, lf, nowNt);
+		setOrInvalidate(wssRf, rf, nowNt);
+		setOrInvalidate(wssLr, lr, nowNt);
+		setOrInvalidate(wssRr, rr, nowNt);
 
-		float frontAvg = (lf + rf) / 2;
-		float rearAvg = (lr + rr) / 2;
+		auto frontAvg = average(lf, rf);
+		auto rearAvg = average(lr, rr);
 
 		switch (wssToVss) {
 			case WssToVssMode::AverageFront:
-				canSpeed.setValidValue(frontAvg, nowNt);
+				setOrInvalidate(canSpeed, frontAvg, nowNt);
 				break;
 			case WssToVssMode::AverageRear:
-				canSpeed.setValidValue(rearAvg, nowNt);
+				setOrInvalidate(canSpeed, rearAvg, nowNt);
 				break;
 			case WssToVssMode::AverageAll:
-				canSpeed.setValidValue((frontAvg + rearAvg) / 2, nowNt);
+				setOrInvalidate(canSpeed, average(frontAvg, rearAvg), nowNt);
 				break;
 			default:
 				break;
@@ -346,6 +423,15 @@ void startCanVss(bool /*isStartup*/) {
 		return;
 	}
 
+	// Nothing from before a restart counts: a value from then would otherwise read as valid until it times out
+	canSpeed.invalidate();
+	wssLf.invalidate();
+	wssRf.invalidate();
+	wssLr.invalidate();
+	wssRr.invalidate();
+	brakeSwitchTimer.init();
+	brakeStatus = CanBrakeStatus::NeverReceived;
+
 	canSpeed.Register();
 	wssLf.Register();
 	wssRf.Register();
@@ -357,5 +443,3 @@ void startCanVss(bool /*isStartup*/) {
 void setCanVss(int type) {
 	engineConfiguration->canVssNbcType = (can_vss_nbc_e)type;
 }
-
-#endif // EFI_CAN_SUPPORT

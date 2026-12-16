@@ -172,12 +172,10 @@ static bool getBrakePedalState() {
 		return engineConfiguration->brakePedalPinInverted ^ efiReadPin(engineConfiguration->brakePedalPin);
 	}
 
-#if EFI_CAN_SUPPORT
 	// Some vehicles broadcast the brake switch on CAN, use that if we have it
 	if (auto canBrake = getCanBrakePedalState()) {
 		return canBrake.Value;
 	}
-#endif // EFI_CAN_SUPPORT
 
 	return engine->engineState.lua.brakePedalState;
 }
