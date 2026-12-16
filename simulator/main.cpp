@@ -18,11 +18,13 @@
 #include "chprintf.h"
 #include "rusEfiFunctionalTest.h"
 #include "flash_int.h"
+#include "persistent_configuration.h"
 
+#include <algorithm>
+#include <cstring>
 #include <iostream>
 #include <filesystem>
 #include <fstream>
-#include <sstream>
 
 #define CONSOLE_WA_SIZE THD_WORKING_AREA_SIZE(4096)
 
@@ -194,76 +196,88 @@ int main(int argc, char** argv) {
 	return 0;
 }
 
+// ConfigurationStorage checks that the two address ranges do not overlap.
+// Keep the existing file names independent of the simulated record size.
 uintptr_t getFlashAddrFirstCopy() {
-	return 1;
+	return sizeof(persistent_config_container_s);
 }
 
 uintptr_t getFlashAddrSecondCopy() {
-	return 2;
+	return 2 * sizeof(persistent_config_container_s);
 }
 
-#include "flash_int.h"
-
-static std::string makeFileName(flashaddr_t addr) {
-	std::stringstream ss;
-
-	ss << "flash" << addr << ".bin";
-
-	return ss.str();
+static const char* makeFileName(flashaddr_t address) {
+	if (address == getFlashAddrFirstCopy()) {
+		return "flash1.bin";
+	}
+	if (address == getFlashAddrSecondCopy()) {
+		return "flash2.bin";
+	}
+	return nullptr;
 }
 
 int intFlashErase(flashaddr_t address, size_t) {
-	// Try to delete the file, swallow any errors (we can overwrite it anyway)
-	try {
-		std::filesystem::remove(makeFileName(address));
-	} catch (...) {}
+	auto fileName = makeFileName(address);
+	if (!fileName) {
+		return FLASH_RETURN_OPERROR;
+	}
 
-	return FLASH_RETURN_SUCCESS;
+	std::error_code error;
+	std::filesystem::remove(fileName, error);
+	return error ? FLASH_RETURN_OPERROR : FLASH_RETURN_SUCCESS;
 }
 
 int intFlashRead(flashaddr_t address, char* buffer, size_t size) {
 	auto fileName = makeFileName(address);
-
-	printf("Simulator: reading config from %s\n", fileName.c_str());
-
-	std::ifstream flash;
-	flash.open(fileName, std::ios::binary);
-
-	if (!flash.is_open()) {
-		// no file, nothing to read
-		// setting ot all 1s emulates real erased flash behavior
-		memset(buffer, 0xFF, size);
-		return HAL_SUCCESS;
+	if (!fileName || !buffer) {
+		return FLASH_RETURN_OPERROR;
 	}
 
-	flash.read(buffer, size);
+	printf("Simulator: reading config from %s\n", fileName);
+	std::ifstream flash(fileName, std::ios::binary);
+	if (!flash) {
+		// Only a missing file represents erased flash.
+		std::error_code error;
+		if (std::filesystem::exists(fileName, error) || error) {
+			return FLASH_RETURN_OPERROR;
+		}
+		memset(buffer, 0xFF, size);
+		return FLASH_RETURN_SUCCESS;
+	}
 
-	flash.close();
+	return flash.read(buffer, size) ? FLASH_RETURN_SUCCESS : FLASH_RETURN_OPERROR;
+}
 
-	return HAL_SUCCESS;
+bool intFlashCompare(flashaddr_t address, const char* buffer, size_t size) {
+	auto fileName = makeFileName(address);
+	if (!fileName || !buffer) {
+		return false;
+	}
+
+	// Verify the persisted bytes without putting a second tune on the stack.
+	std::ifstream flash(fileName, std::ios::binary);
+	char chunk[256];
+	while (size) {
+		const size_t count = std::min(size, sizeof(chunk));
+		if (!flash.read(chunk, count) || memcmp(chunk, buffer, count) != 0) {
+			return false;
+		}
+		buffer += count;
+		size -= count;
+	}
+	return flash.good();
 }
 
 int intFlashWrite(flashaddr_t address, const char* buffer, size_t size) {
 	auto fileName = makeFileName(address);
-	printf("Simulator: writing config to %s\n", fileName.c_str());
+	if (!fileName || !buffer) {
+		return FLASH_RETURN_OPERROR;
+	}
 
-	std::ofstream flash;
-	flash.open(fileName, std::ios::binary | std::ios::trunc);
-
+	printf("Simulator: writing config to %s\n", fileName);
+	std::ofstream flash(fileName, std::ios::binary | std::ios::trunc);
 	flash.write(buffer, size);
-
 	flash.close();
 
-	return HAL_SUCCESS;
+	return flash ? FLASH_RETURN_SUCCESS : FLASH_RETURN_OPERROR;
 }
-
-// Write from file in to memory
-// void simulatorWriteFlash(const persistent_config_container_s& cfg) {
-// 	std::ofstream flash;
-// 	flash.open(simFileName, std::ios::binary | std::ios::trunc);
-
-// 	const char* ptr = reinterpret_cast<const char*>(&cfg);
-// 	flash.write(ptr, sizeof(cfg));
-
-// 	flash.close();
-// }
