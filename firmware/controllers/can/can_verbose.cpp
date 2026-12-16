@@ -147,7 +147,8 @@ struct Fueling {
 
 static void populateFrame(Fueling& msg) {
 	msg.cylAirmass = engine->fuelComputer.sdAirMassInOneCylinder;
-	msg.estAirflow = (float)engine->engineState.airflowEstimate;
+	// The verbose channel has one more decimal place than the source.
+	msg.estAirflow = std::min<float>(engine->engineState.airflowEstimate, 655.35f);
 	msg.fuel_pulse = (float)engine->outputChannels.actualLastInjection;
 	msg.knockCount = engine->module<KnockController>()->getKnockCount();
 }

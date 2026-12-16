@@ -40,6 +40,7 @@ or
 ### Fixed
  - Mark the shared BusFault entry as a Thumb function on Cortex-M7.
  - Reject invalid inverse throttle flow and park the air request and trim on invalid dispatcher inputs.
+ - Bound airflow telemetry and report invalid torque inputs without changing the fuel calculation.
 
 ## December 2026 Release
 

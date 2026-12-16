@@ -10,6 +10,9 @@ class ValueProvider3D;
 #include "fuel_computer_generated.h"
 
 struct IFuelComputer : public fuel_computer_s {
+	// The last air sample was missing, or one the torque model can't use (nonfinite load, cylinder mass outside
+	// 0-65.535 g). Fueling isn't affected: it's for the torque model to tell that apart from measured zero charge.
+	bool invalidAirSample = false;
 	virtual mass_t getCycleFuel(mass_t airmass, float rpm, float load) = 0;
 	temperature_t getTCharge(float rpm, float tps);
 	float getLoadOverride(float defaultLoad, load_override_e overrideMode) const;

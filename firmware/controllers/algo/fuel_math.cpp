@@ -167,7 +167,11 @@ static float getBaseFuelMass(float rpm) {
 	auto model = getAirmassModel(engineConfiguration->fuelAlgorithm);
 	efiAssert(ObdCode::CUSTOM_ERR_ASSERT, model != nullptr, "Invalid airmass mode", 0.0f);
 
-	auto airmass = model->getAirmass(rpm, true).value_or(AirmassResult{});
+	auto sample = model->getAirmass(rpm, true);
+	auto airmass = sample.value_or(AirmassResult{});
+	// For the torque model only, which can't work from this sample. Fueling uses it exactly as it always has.
+	engine->fuelComputer.invalidAirSample = !sample || !std::isfinite(airmass.EngineLoadPercent) ||
+											!(airmass.CylinderAirmass >= 0 && airmass.CylinderAirmass <= 65.535f);
 
 	// Plop some state for others to read
 	float normalizedCylinderFilling = 100 * airmass.CylinderAirmass / getStandardAirCharge();
@@ -181,7 +185,8 @@ static float getBaseFuelMass(float rpm) {
 	auto gramPerMs = rpm == 0 ? 0 : gramPerCycle / getEngineCycleDuration(rpm);
 
 	// convert g/s -> kg/h
-	engine->engineState.airflowEstimate = gramPerMs * 3600000 /* milliseconds per hour */ / 1000 /* grams per kg */;
+	float flow = gramPerMs * 3600000 / 1000; // g/ms to kg/h
+	engine->engineState.airflowEstimate = std::isfinite(flow) ? std::clamp(flow, 0.0f, 6553.5f) : 0;
 
 	float baseFuelMass = engine->fuelComputer.getCycleFuel(airmass.CylinderAirmass, rpm, airmass.EngineLoadPercent);
 
