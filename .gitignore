@@ -60,3 +60,25 @@ Icon
 Network Trash Folder
 Temporary Items
 .apdisk
+
+# Local calibration, telemetry and recovery material
+*.msq.*
+*.MSQ
+*.mlg
+*.mlq
+*.MLG
+*.MLQ
+/mainController.ini
+/TunerStudioProjects/
+/*-ECU-Backup/
+
+# Private build archives, engineering records and local tools
+/artifacts/
+/traction-control/
+/docs/tc-stabilization/
+/docs/repository-migration/
+/repository-migration/
+/.agents/
+/.codex/
+.venv/
+__pycache__/
