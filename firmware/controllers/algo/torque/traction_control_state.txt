@@ -9,9 +9,40 @@ struct_no_prefix traction_control_state_s
 	uint16_t axleTorqueLimit;Permitted axle torque;"Nm", 1, 0, 0, 60000, 0
 	int16_t autoscale engineTorqueLimit;Permitted engine torque;"Nm", 0.1, 0, -2000, 2000, 1
 	int16_t autoscale slipRate;Slip speed rate of change;"kph/s", 0.1, 0, -3000, 3000, 1
+
+	uint8_t tcState;Traction control state;"", 1, 0, 0, 6, 0
+	uint8_t tcReason;Traction control inhibit/fault reason;"", 1, 0, 0, 20, 0
+	uint8_t wheelSpeedAge;Oldest wheel speed age (255 = unusable);"ms", 1, 0, 0, 255, 0
+	uint8_t tcFaultCount;Traction control wheel speed faults;"", 1, 0, 0, 255, 0
+
+	uint8_t releasePhase;TC recovery phase (0 none, 1 holding, 2 handing back);"", 1, 0, 0, 2, 0
+	uint8_t brakeStatus;TC CAN brake status (0 never, 1 off, 2 on, 3 invalid, 4 timeout, 5 off no pressure);"", 1, 0, 0, 5, 0
+	uint8_t wheelFrameSequence;TC wheel frame counter (low byte);"", 1, 0, 0, 255, 0
+	uint8_t otherBusFrames;TC source frames ignored on CAN2 (low byte);"", 1, 0, 0, 255, 0
+	uint8_t autoscale shadowReduction;TC hypothetical reduction (never applied);"%", 0.5, 0, 0, 100, 1
+	uint8_t autoscale shadowRetard;TC hypothetical retard (never applied);"deg", 0.2, 0, 0, 50, 1
+
+	bit shadowOnly;TC shadow-only build (never acts)
+	bit wheelValidLf;TC wheel LF valid
+	bit wheelValidRf;TC wheel RF valid
+	bit wheelValidLr;TC wheel LR valid
+	bit wheelValidRr;TC wheel RR valid
+	bit nolog intent;Configured TC intent
+	bit nolog permission;TC active controller running
+	bit eligible;TC may introduce new reduction
+	bit previewValid;Hypothetical calculation valid
+	bit curveInvalid;Invalid retard calibration
+	bit intervening;TC retard applied at last consumption
+	uint8_t activeState;Active controller state;"", 1, 0, 0, 6, 0
+	uint8_t activeReason;Active inhibit reason;"", 1, 0, 0, 20, 0
+	uint8_t grantResult;TC status 0 inactive 1 waiting for sensors 2 running 3 startup or edit 4 latched 5 invalid profile 6 shadow build;"", 1, 0, 0, 6, 0
+	uint8_t revokeReason;TC revocation reason;"", 1, 0, 0, 7, 0
+	uint32_t nolog grantGeneration;TC authority epoch;"", 1, 0, 0, 0, 0
 	uint16_t fastPasses;Completed fast passes;"", 1, 0, 0, 0, 0
 	uint16_t fastOverlaps;Rejected overlapping fast passes;"", 1, 0, 0, 0, 0
 	uint16_t fastMaxUs;Longest fast pass;"us", 1, 0, 0, 0, 0
 	uint16_t fastGapUs;Longest interval between fast passes;"us", 1, 0, 0, 0, 0
 	uint16_t mainStackFree;MainLoop untouched stack floor;"bytes", 1, 0, 0, 65535, 0
+	uint8_t selectedMode;TC selected mode (0 Shadow, 1 Disabled, 2 Active);"", 1, 0, 0, 255, 0
+	uint8_t effectiveMode;TC effective mode (0 Shadow, 1 Disabled, 2 Active);"", 1, 0, 0, 2, 0
 end_struct

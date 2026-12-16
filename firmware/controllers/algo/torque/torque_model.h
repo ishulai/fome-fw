@@ -30,6 +30,17 @@ public:
 
 	// Output to ETB
 	virtual percent_t getThrottleRequest() = 0;
+
+protected:
+	// The request limited by everything but traction control, set by applyTorqueLimits(), and the spark reduction
+	// that alone would ask for. commandSparkReduction() hands that on, so only traction control's part of a
+	// reduction is held to TC's release rules (see TorqueReductionController::setReductionRequest()).
+	float m_torqueLimitedIndependent = 0;
+	float m_sparkReductionIndependent = 0;
+	// The gross torque the spark reduction is a fraction of
+	float m_sparkReductionGross = 0;
+	// The request limited by everything including traction control, whether or not TC's limit is applied
+	float m_tractionShadowLimit = 0;
 };
 
 class AirmassDispatcher {
@@ -50,6 +61,8 @@ private:
 
 class TorqueModel : public TorqueModelBase {
 public:
+	// Validate inputs already available at ignition without advancing either PID.
+	static float pendingDemand(float lastRequest);
 	float driverDemand() const override;
 	expected<float> idleDemand(float driverDemand) override;
 	float getTorqueLoss() override;

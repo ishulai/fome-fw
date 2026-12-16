@@ -468,8 +468,12 @@ bool validateConfig() {
 	if (engineConfiguration->enableTorqueModel) {
 		ensureArrayIsAscending("Driver torque demand pedal", config->driverTorquePedalBins);
 		ensureArrayIsAscending("Driver torque demand RPM", config->driverTorqueRpmBins);
+	}
 
-		ensureArrayIsAscending("Torque reduction bins", config->torqueReductionRetardReqBins);
+	if (engineConfiguration->enableTorqueModel || TcSession::observing()) {
+		if (!TorqueReductionController::isCalibrationValid()) {
+			warning(ObdCode::CUSTOM_ERR_AXIS_ORDER, "Invalid torque reduction curve, native reduction inhibited");
+		}
 	}
 
 	return true;

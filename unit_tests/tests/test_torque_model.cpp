@@ -1,5 +1,6 @@
 #include "pch.h"
 
+#include "fuel_math.h"
 #include "throttle_model.h"
 
 using ::testing::_;
@@ -362,10 +363,9 @@ public:
 };
 } // namespace
 
-TEST(TorqueModelFlow, DisabledIsANoOp) {
-	// onFastCallback only reads engineConfiguration->enableTorqueModel; EngineTestHelper
-	// gives us a valid config without needing any torque-model setup.
+TEST(TorqueModelFlow, DisabledSkipsDemandAndAirmass) {
 	EngineTestHelper eth(engine_type_e::TEST_ENGINE);
+	config->tcOperatingMode = TcOperatingMode::Disabled;
 	engineConfiguration->enableTorqueModel = false;
 
 	FlowMockTorqueModel tm;
@@ -532,10 +532,10 @@ TEST(TorqueModelFlow, SparkReductionClampsToZeroOnceThrottleCatchesDown) {
 // path: the current airmass->torque estimate is the demand, traction control limits it, and the
 // limit is enforced by spark reduction only (no ETB / no airmass command).
 
-TEST(CutOnlyTraction, NoOpWhenTractionAlsoDisabled) {
+TEST(CutOnlyTraction, ClearsSparkWhenBothDisabled) {
 	EngineTestHelper eth(engine_type_e::TEST_ENGINE);
 	engineConfiguration->enableTorqueModel = false;
-	engineConfiguration->enableTractionControl = false;
+	config->tcOperatingMode = TcOperatingMode::Disabled;
 
 	FlowMockTorqueModel tm;
 	tm.m_limited = 250;
@@ -544,16 +544,50 @@ TEST(CutOnlyTraction, NoOpWhenTractionAlsoDisabled) {
 
 	tm.onFastCallback();
 
-	// Neither mode active: nothing ran.
+	// Neither mode active: release spark without running limiters or commanding air.
 	EXPECT_FLOAT_EQ(tm.m_limiterSawRequest, -1);
-	EXPECT_FLOAT_EQ(tm.m_commandedSparkReduction, -1);
+	EXPECT_FLOAT_EQ(tm.m_commandedSparkReduction, 0);
 	EXPECT_FLOAT_EQ(tm.m_commandedAirmass, -1);
+}
+
+TEST(CutOnlyTraction, KeepsLimitingWhileEitherModeIsEnabled) {
+	EngineTestHelper eth(engine_type_e::TEST_ENGINE);
+	FlowMockTorqueModel tm;
+	setCylinderCount(4);
+	engine->fuelComputer.sdAirMassInOneCylinder = 1.0f; // 360 Nm
+	tm.m_demand = 360;
+	tm.m_limited = 180;
+
+	config->tcOperatingMode = TcOperatingMode::Shadow;
+	engineConfiguration->enableTorqueModel = true;
+	tm.onFastCallback();
+	ASSERT_FLOAT_EQ(tm.m_commandedSparkReduction, 0.5f);
+
+	config->tcOperatingMode = TcOperatingMode::Disabled;
+	tm.m_limited = 270;
+	tm.onFastCallback();
+	EXPECT_FLOAT_EQ(tm.m_commandedSparkReduction, 0.25f);
+
+	config->tcOperatingMode = TcOperatingMode::Shadow;
+	tm.onFastCallback();
+	engineConfiguration->enableTorqueModel = false;
+	tm.m_limited = 90;
+	tm.onFastCallback();
+	EXPECT_FLOAT_EQ(tm.m_commandedSparkReduction, 0); // no spark-only grant
+
+	engineConfiguration->enableTorqueModel = true;
+	tm.onFastCallback();
+	engineConfiguration->enableTorqueModel = false;
+	config->tcOperatingMode = TcOperatingMode::Disabled;
+	tm.onFastCallback();
+	EXPECT_FLOAT_EQ(tm.m_commandedSparkReduction, 0);
+	EXPECT_FLOAT_EQ(tm.m_sparkReductionRequest, 0);
 }
 
 TEST(CutOnlyTraction, CurrentAirmassTorqueIsTheDemand) {
 	EngineTestHelper eth(engine_type_e::TEST_ENGINE);
 	engineConfiguration->enableTorqueModel = false;
-	engineConfiguration->enableTractionControl = true;
+	config->tcOperatingMode = TcOperatingMode::Shadow;
 
 	FlowMockTorqueModel tm;
 	engine->fuelComputer.sdAirMassInOneCylinder = 1.0f;
@@ -576,7 +610,7 @@ TEST(CutOnlyTraction, CurrentAirmassTorqueIsTheDemand) {
 TEST(CutOnlyTraction, SparkBurnsTheGapWhenLimited) {
 	EngineTestHelper eth(engine_type_e::TEST_ENGINE);
 	engineConfiguration->enableTorqueModel = false;
-	engineConfiguration->enableTractionControl = true;
+	config->tcOperatingMode = TcOperatingMode::Shadow;
 
 	FlowMockTorqueModel tm;
 	engine->fuelComputer.sdAirMassInOneCylinder = 1.0f;
@@ -585,19 +619,17 @@ TEST(CutOnlyTraction, SparkBurnsTheGapWhenLimited) {
 
 	tm.onFastCallback();
 
-	float expected = (360.0f - 200.0f) / 360.0f;
-	EXPECT_NEAR(tm.m_commandedSparkReduction, expected, 0.001);
+	EXPECT_EQ(tm.m_commandedSparkReduction, 0); // dormant without permission
 	EXPECT_FLOAT_EQ(tm.m_commandedAirmass, -1); // still no ETB
 }
 
-// End-to-end: real traction controller, disabled torque model. A slipping driven axle must drive a
-// real spark reduction with no ETB / airmass command anywhere in the loop.
+// Regression name retained. No permission means no spark or ETB command even with real slip.
 TEST(CutOnlyTraction, RealTractionControlCutsViaSpark) {
 	EngineTestHelper eth(engine_type_e::TEST_ENGINE);
 	auto& tm = engine->module<TorqueModel>().unmock();
 
 	engineConfiguration->enableTorqueModel = false;
-	engineConfiguration->enableTractionControl = true;
+	config->tcOperatingMode = TcOperatingMode::Shadow;
 	engineConfiguration->torqueModel.engineMaximum = 0; // isolate: only traction control limits
 	engineConfiguration->torqueModel.axleMaximum = 0;
 
@@ -629,7 +661,8 @@ TEST(CutOnlyTraction, RealTractionControlCutsViaSpark) {
 		tm.onFastCallback();
 	}
 
-	EXPECT_GT(tm.m_sparkReductionRequest, 0);
+	EXPECT_EQ(tm.m_sparkReductionRequest, 0);
+	EXPECT_EQ(tm.getThrottleRequest(), 0);
 }
 
 // ============================ idleDemand ============================
@@ -806,4 +839,92 @@ TEST(TorqueModelLoss, SupportsNegativeLoss) {
 	Sensor::setMockValue(SensorType::Rpm, 2500);
 
 	EXPECT_NEAR(tm.getTorqueLoss(), -15, 0.1);
+}
+
+TEST(TorqueModelFlow, InvalidAirClearsBothModes) {
+	EngineTestHelper eth(engine_type_e::TEST_ENGINE);
+	setCylinderCount(4);
+	auto& tm = engine->module<TorqueModel>().unmock();
+	auto& reduction = engine->torqueReductionController;
+	engineConfiguration->torqueModel.engineMaximum = 36;
+	config->torqueReductionAllowSparkCut = true;
+	for (auto& row : config->driverTorqueTable) {
+		for (auto& cell : row) {
+			cell = 360;
+		}
+	}
+	for (bool full : {false, true}) {
+		engineConfiguration->enableTorqueModel = full;
+		config->tcOperatingMode = !full ? TcOperatingMode::Shadow : TcOperatingMode::Disabled;
+		for (float bad : {NAN, INFINITY, -INFINITY, -0.1f, 20.0f, 1e30f}) {
+			engine->fuelComputer.sdAirMassInOneCylinder = 1;
+			tm.onFastCallback();
+			ASSERT_EQ(reduction.update() > 0, full);
+			ASSERT_EQ(reduction.cutFraction > 0, full);
+			engine->fuelComputer.sdAirMassInOneCylinder = bad;
+			tm.onFastCallback();
+			EXPECT_EQ(tm.m_airmassActual, 0);
+			EXPECT_EQ(tm.m_torqueRequested, 0);
+			EXPECT_EQ(tm.m_sparkReductionRequest, 0);
+			EXPECT_EQ(tm.getThrottleRequest(), 0);
+			EXPECT_EQ(reduction.update(), 0);
+			EXPECT_EQ(reduction.cutFraction, 0);
+			EXPECT_FALSE(engine->torqueReductionSparkLimiter.shouldSkip());
+		}
+	}
+}
+
+TEST(TorqueModelFlow, RejectsInvalidDemandBeforeCommand) {
+	EngineTestHelper eth(engine_type_e::TEST_ENGINE);
+	engineConfiguration->enableTorqueModel = true;
+	setCylinderCount(4);
+	engine->fuelComputer.sdAirMassInOneCylinder = 1;
+	for (float bad : {NAN, INFINITY, -INFINITY, 4000.0f, -4000.0f}) {
+		for (auto input :
+			 {&FlowMockTorqueModel::m_demand,
+			  &FlowMockTorqueModel::m_idleDemand,
+			  &FlowMockTorqueModel::m_limited,
+			  &FlowMockTorqueModel::m_loss}) {
+			FlowMockTorqueModel tm;
+			tm.m_demand = 360;
+			tm.m_limited = 36;
+			tm.*input = bad;
+			tm.onFastCallback();
+			EXPECT_EQ(tm.m_commandedAirmass, 0);
+			EXPECT_EQ(tm.m_commandedSparkReduction, 0);
+			EXPECT_EQ(tm.m_airmassTarget, 0);
+			EXPECT_EQ(tm.m_torqueRequestedLimited, 0);
+		}
+	}
+}
+
+TEST(TorqueModelFlow, InvalidSampleIsNotZeroAirDemand) {
+	EngineTestHelper eth(engine_type_e::TEST_ENGINE);
+	setCylinderCount(4);
+	auto& tm = engine->module<TorqueModel>().unmock();
+	engineConfiguration->enableTorqueModel = true;
+	for (auto& row : config->driverTorqueTable) {
+		for (auto& cell : row) {
+			cell = 360;
+		}
+	}
+	// Fueling handles these samples as it always has (F9: the torque model's rejection doesn't change fueling), so give
+	// it the running corrections it multiplies by
+	engine->engineState.baroCorrection = 1;
+	engine->fuelComputer.running.intakeTemperatureCoefficient = 1;
+	engine->fuelComputer.running.coolantTemperatureCoefficient = 1;
+	engine->fuelComputer.running.postCrankingFuelCorrection = 1;
+	for (float bad : {NAN, INFINITY, -INFINITY, -1.0f, 1e30f}) {
+		EXPECT_CALL(*eth.mockAirmass, getAirmass(testing::_, testing::_))
+				.WillOnce(testing::Return(AirmassResult{bad, 50}));
+		getCycleInjectionMass(2000, false);
+		EXPECT_TRUE(engine->fuelComputer.invalidAirSample);
+		tm.onFastCallback();
+		// The logged flow estimate stays within what its channel can carry
+		EXPECT_GE(engine->engineState.airflowEstimate, 0);
+		EXPECT_LE(engine->engineState.airflowEstimate, 6553.5f);
+		EXPECT_EQ(tm.m_airmassTarget, 0);
+		EXPECT_EQ(tm.getThrottleRequest(), 0);
+		EXPECT_EQ(engine->torqueReductionController.update(), 0);
+	}
 }

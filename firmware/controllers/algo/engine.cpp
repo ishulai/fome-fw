@@ -211,6 +211,7 @@ int Engine::getGlobalConfigurationVersion() const {
 }
 
 void Engine::reset() {
+	// Constructor only. TcSession starts disarmed via member initialization, before the scheduler can lock.
 	/**
 	 * it's important for wrapAngle() that engineCycle field never has zero
 	 */
@@ -244,6 +245,7 @@ void Engine::OnTriggerStateProperState(efitick_t nowNt) {
 }
 
 void Engine::OnTriggerSynchronizationLost() {
+	tcSession.revoke(TcSession::Stop::Sync);
 	efiPrintf("engine stopped");
 
 	rpmCalculator.setStopSpinning();
@@ -275,6 +277,7 @@ void Engine::OnTriggerSyncronization(bool wasSynchronized, bool isDecodingError)
 		// that's a bit of a hack, a sweet OOP solution would be a real callback or at least 'needDecodingErrorLogic'
 		// method?
 		if (isDecodingError) {
+			tcSession.revoke(TcSession::Stop::Sync);
 #if EFI_PROD_CODE
 			if (engineConfiguration->verboseTriggerSynchDetails ||
 				(triggerCentral.triggerState.someSortOfTriggerError() && !engineConfiguration->silentTriggerError)) {
@@ -453,7 +456,39 @@ injection_mode_e getCurrentInjectionMode() {
  * The idea of this method is to execute all heavy calculations in a lower-priority thread,
  * so that trigger event handler/IO scheduler tasks are faster.
  */
+bool FastOwner::enter() {
+	chibios_rt::CriticalSectionLocker lock;
+	if (m_busy) {
+		m_interrupted = true;
+		return false;
+	}
+	m_busy = true;
+	m_interrupted = false;
+	return true;
+}
+
+bool FastOwner::interrupted() const {
+	chibios_rt::CriticalSectionLocker lock;
+	return m_busy && m_interrupted;
+}
+
+void FastOwner::leave() {
+	chibios_rt::CriticalSectionLocker lock;
+	m_busy = false;
+}
+
 void Engine::periodicFastCallback() {
+	if (!fastOwner.enter()) {
+		tcSession.revoke(TcSession::Stop::Overlap);
+		tractionController.fastOverlaps++;
+		return;
+	}
+	runFastPass();
+	fastOwner.leave();
+}
+
+// Keep the large frame off the contended interrupt path.
+void Engine::runFastPass() {
 	const auto start = getTimeNowNt();
 	if (lastFastStart && start >= lastFastStart) {
 		tractionController.fastGapUs = std::max<uint16_t>(tractionController.fastGapUs,

@@ -41,7 +41,7 @@ void setWheels(float front, float rear) {
 
 // Flat slip-target table at `target`, sane gains, front-driven.
 void configureTc(float target) {
-	engineConfiguration->enableTractionControl = true;
+	config->tcOperatingMode = TcOperatingMode::Shadow;
 	auto& tc = engineConfiguration->tractionControl;
 	tc.drivenAxleIsFront = true; // driven = {LF, RF}, reference = {LR, RR}
 	tc.minimumSpeed = 5;
@@ -273,7 +273,7 @@ TEST(TractionControl, TargetTrimAxisSelectsColumn) {
 TEST(TractionControl, DisarmedWhenDisabled) {
 	EngineTestHelper eth(engine_type_e::TEST_ENGINE);
 	configureTc(10);
-	engineConfiguration->enableTractionControl = false;
+	config->tcOperatingMode = TcOperatingMode::Disabled;
 	detectGear(2, 4);
 	setWheels(60, 50);
 
@@ -593,4 +593,46 @@ TEST(TractionControl, DTermUsesSlipRate) {
 	float growing = firstLimit(50);
 	// D = 5 axle-Nm per kph/s * 50 kph/s = 250 axle-Nm, 31.25 engine-Nm at ratio 8
 	EXPECT_NEAR(steady - growing, 250 / 8.0f, 0.5);
+}
+
+TEST(TractionControl, DisableClearsSparkAndRearmsReleased) {
+	EngineTestHelper eth(engine_type_e::TEST_ENGINE);
+	auto& tm = engine->module<TorqueModel>().unmock();
+	auto& reduction = engine->torqueReductionController;
+	engineConfiguration->enableTorqueModel = false;
+	configureTc(5);
+	detectGear(2, 4);
+	setCylinderCount(4);
+	engine->fuelComputer.sdAirMassInOneCylinder = 1.0f;
+
+	config->torqueReductionRetard[0] = 2;
+	config->torqueReductionAllowSparkCut = true;
+	// Neither light nor saturated preview can activate with the incompatible flag.
+	for (float driven : {60.0f, 120.0f}) {
+		setWheels(driven, 50);
+		tm.onFastCallback();
+		ASSERT_FALSE(tm.limitedByTraction);
+		ASSERT_EQ(reduction.update(), 0);
+		ASSERT_EQ(reduction.cutFraction, 0);
+
+		// EngineState consumes the request on the pass following the model callback.
+		config->tcOperatingMode = TcOperatingMode::Disabled;
+		tm.onFastCallback();
+		EXPECT_FALSE(tm.limitedByTraction);
+		EXPECT_FLOAT_EQ(tm.m_sparkReductionRequest, 0);
+		EXPECT_FLOAT_EQ(reduction.update(), 0);
+		EXPECT_FLOAT_EQ(reduction.reductionRequest, 0);
+		EXPECT_FLOAT_EQ(reduction.cutFraction, 0);
+		for (int i = 0; i < 8; i++) {
+			EXPECT_FALSE(engine->torqueReductionSparkLimiter.shouldSkip());
+		}
+
+		// No slip on re-entry: the previous PID and handback must not resume the cut.
+		setWheels(50, 50);
+		config->tcOperatingMode = TcOperatingMode::Shadow;
+		tm.onFastCallback();
+		EXPECT_FALSE(tm.limitedByTraction);
+		EXPECT_FLOAT_EQ(reduction.update(), 0);
+		EXPECT_FLOAT_EQ(reduction.cutFraction, 0);
+	}
 }

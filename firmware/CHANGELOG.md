@@ -33,11 +33,14 @@ or
 ### Breaking Changes
  - Enter TPS, accelerator pedal and ETB settings manually. Automatic calibration controls are unavailable to prevent startup synchronization from overwriting sensor calibration.
  - CAN wheel speed, vehicle speed and brake decoding now use CAN1. Matching source frames on CAN2 are counted and ignored.
+ - Traction control and torque model limits now use retard only by default. Review Torque model > Torque reduction before relying on fast limits. Optional spark cut leaves fuel injection active.
 
 ### Added
  - Enable EFI_PRESERVE_RESIDENT_BOOT to keep the resident bootloader, boot address and startup brownout setting unchanged.
  - Support two-byte internal wideband status on CAN2 with EFI_WIDEBAND_LEGACY_STATUS_CAN2.
  - Log maximum fast callback duration, start interval and the MainLoop stack fill margin.
+ - An invalid torque reduction curve now warns and inhibits native reduction without preventing engine startup.
+ - Traction control state, fault reason, wheel speed age and fault count log channels.
 
 ### Fixed
  - Mark the shared BusFault entry as a Thumb function on Cortex-M7.
@@ -47,6 +50,13 @@ or
  - BMW E8x/E9x (MK60e5) CAN: truncated frames, remote frames and extended-ID frames are ignored instead of being decoded as wheel speed, brake, vehicle speed or acceleration data.
  - Native torque reduction now rejects decreasing retard curves, invalid values and unordered request bins. Equal retard values remain valid.
  - A zero torque reduction request now removes retard even with a nonzero first curve value.
+ - Traction control now checks pending ignition reductions against current wheel, gear, brake and engine conditions before applying them. A fault cannot increase the modeled traction reduction during release.
+ - Traction control on BMW E8x/E9x (MK60e5) or MK 100 UHP CAN without a brake switch: a brake status the module reports as invalid or without valid wheel pressures, or one that stops arriving, now keeps traction control off instead of counting as "brake released". With a clutch input configured, traction control only acts with the clutch engaged.
+ - Traction control no longer reads one wheel speed sensor stuck at zero while the car is moving as 100 % wheel slip: when a wheel turns at less than half the speed of the faster undriven wheel, traction control stands down until the speeds agree again.
+ - Unusable wheel data prevents new traction requests. Fault release ends within 200 ms. Requalification requires at least five good wheel frames over at least 100 ms in one gear.
+ - Torque reduction logs now show the correctly scaled spark skip command and a separate request indicator, including commands below the percentage resolution. These are not measured skips.
+ - Invalid air and torque inputs now clear native reduction and park the torque model's throttle request.
+ - Disabling native traction control clears its pending intervention. Independent engine limits retain their own authority.
 
 ## December 2026 Release
 

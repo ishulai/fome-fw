@@ -13,3 +13,15 @@ Accept standard data frames only. Check payload length before reading wheel spee
 CAN VSS dispatch accepts CAN1 only. Independent IMU dispatch has its own validation. Read a single complete snapshot under the same critical section used for publication. Its sequence, source generation, brake and fault counters retain evidence across repeated reads and transient errors. A source reset retires the previous generation.
 
 Verify that a frame on CAN2 changes only the ignored-frame counter. Inject a partially published wheel update, an invalid frame immediately followed by a good one and a source switch between polls. Never combine readings across generations.
+
+## Controller and actuator
+
+The observer and intervening controller have separate state. Observation can continue when the actuation path has no authority. A valid generation belongs to one source and one session. The torque producer separates independent limits from the incremental traction request. The ignition consumer checks current inputs, generation, fault evidence and expiry again. A revoked request cannot resume from a released generation.
+
+For a wheel fault, cap the remaining request by the previously consumed fraction, absolute torque deficit and retard. Complete release within 200 ms. Gear loss or a shift requires requalification. A brake, clutch, engine-protection or invalid-demand veto cancels the TC share at use. Independent protection remains in force. Three fault releases within ten seconds can latch the controller off.
+
+Require at least five distinct good wheel frames over 100 ms in one gear. A sample aged 100 ms is stale for TC even while general vehicle speed is still valid. A wheel slower than half the faster undriven wheel at speed fails plausibility. Qualify released brake status over a separate 100 ms interval. A raw switch value cannot replace the combined verdict. Code 3 lacks pressure confirmation.
+
+## Fast callback ownership
+
+MainLoop and trigger callbacks share one nonblocking owner. An overlapping entry revokes authority, marks the current pass interrupted and returns without queuing another pass. Sync loss, decoding errors and source changes invalidate pending authority. Verify first-pass freshness, latency and physical stack margins on the target before relying on the controller.

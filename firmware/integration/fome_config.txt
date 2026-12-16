@@ -1869,6 +1869,11 @@ uint8_t[8] postCrankingEnrichRuntimeBins;Time since cranking ended points for th
 		table_cols num REV_LIMIT_TABLE_SIZE int16_t autoscale revLimitXBins;;"", 0.1, 0, -3000, 3000, 1
 		table_values uint16_t revLimitTable;RPM limit for the selected axis values. When the CLT curve is enabled, the lower limit applies.;"RPM", 1, 0, 0, 20000, 0
 	end_table
+
+	custom TcOperatingMode 1 bits, U08, @OFFSET@, [0:7], "Shadow", "Disabled", "Active"
+	TcOperatingMode tcOperatingMode;Shadow calculates without intervention. Disabled stops calculation. Active permits retard after qualification on every start. Importing an Active tune selects Active.
+
+	bit torqueReductionAllowSparkCut,"Enabled","Disabled";Allow spark suppression above the last retard bin for both traction control and torque model limits. Fuel injection continues during spark suppression.
 end_struct
 
 ! Pedal Position Sensor

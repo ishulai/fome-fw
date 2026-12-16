@@ -103,7 +103,8 @@ void setDefaultIgnition() {
 
 	// Torque-reduction controller: spark retard handles the reduction request up to the end
 	// of the table's axis (here, a request of 0.5). Beyond that the retard is held at its
-	// maximum and cylinder cut supplements it, ramping to a full cut at a request of 1.
+	// maximum. Spark cut beyond that point requires explicit authorization.
+	config->torqueReductionAllowSparkCut = false;
 	setLinearCurve(config->torqueReductionRetardReqBins, 0, 0.5, 0.01);
 	copyArray(config->torqueReductionRetard, {0, 2, 4, 6, 8, 10, 12, 15});
 

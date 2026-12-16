@@ -51,3 +51,9 @@
 #define EFI_HPFP TRUE
 
 #define EFI_MAIN_RELAY_CONTROL TRUE
+
+// Shadow-only traction control (see stm32f4/efifeatures.h): off here, so the active controller's tests run; the shadow
+// tests build with -DEFI_TC_SHADOW_ONLY=TRUE
+#ifndef EFI_TC_SHADOW_ONLY
+#define EFI_TC_SHADOW_ONLY FALSE
+#endif

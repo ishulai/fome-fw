@@ -177,6 +177,7 @@ void configStepsBoot(BootPhase phase) {
 
 void configStepsStartupFinished() {
 	startupFinished = true;
+	engine->tcSession.configurationApplied(sequence.isRebootRequired());
 }
 
 bool isStartupFinished() {
@@ -190,11 +191,13 @@ void configStepsReset() {
 #endif
 
 void configStepsBeginChange() {
+	engine->tcSession.revoke(TcSession::Stop::Config);
 	sequence.beginChange();
 }
 
 void configStepsFinishChange() {
 	sequence.finishChange();
+	engine->tcSession.configurationApplied(sequence.isRebootRequired());
 
 	if (sequence.isRebootRequired()) {
 		efiPrintf("Some configuration changes need a reboot to take effect");

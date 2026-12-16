@@ -4,38 +4,189 @@
 #include "gppwm_channel.h"
 
 // True when traction control should run without the full torque model: no ETB / airmass control,
-// the limit is enforced by spark retard + cut only (the current airmass->torque estimate is the
+// the TC limit uses spark retard only (the current airmass->torque estimate is the
 // demand). Shared by the torque-model orchestration and the torque-reduction actuator gate.
 static bool isCutOnlyTractionMode() {
-	return !engineConfiguration->enableTorqueModel && engineConfiguration->enableTractionControl;
+	return !engineConfiguration->enableTorqueModel && TcSession::observing();
+}
+
+// Validate before assigning scaled channels. Ordered comparisons reject NaN and infinities.
+static bool validTorque(float value) {
+	return value >= -2000 && value <= 2000;
+}
+
+static constexpr float torquePerGramAir = 90;
+
+static float currentAirMass() {
+	float mass = engine->fuelComputer.sdAirMassInOneCylinder * engine->engineState.cylinderCount;
+	if (engine->fuelComputer.invalidAirSample || !(mass >= 0 && mass <= 65) ||
+		(isCutOnlyTractionMode() && !validTorque(mass * torquePerGramAir))) {
+		return NAN;
+	}
+	return mass;
+}
+
+static float evalGenericLimit(size_t i, expected<float> gearRatio, TorqueModel* log) {
+	auto& lim = engineConfiguration->torqueLimiters[i];
+	if (!lim.enable) {
+		if (log) {
+			log->m_limiterXAxisValue[i] = 0;
+			log->m_limiterYAxisValue[i] = 0;
+			log->m_limiterTorque[i] = 0;
+		}
+		return 0;
+	}
+
+	float x = readGppwmChannel(lim.xAxis).value_or(0);
+	float y = readGppwmChannel(lim.yAxis).value_or(0);
+	if (!(x >= -32768 && x <= 32767 && y >= -32768 && y <= 32767)) {
+		return NAN;
+	}
+	if (log) {
+		log->m_limiterXAxisValue[i] = x;
+		log->m_limiterYAxisValue[i] = y;
+	}
+
+	// Table is indexed [y][x]: y is the row axis, x is the column axis.
+	float limit = interpolate3d(lim.table, lim.yBins, y, lim.xBins, x);
+	if (!(limit >= 0 && limit <= 65535)) {
+		return NAN;
+	}
+	if (log) {
+		log->m_limiterTorque[i] = limit;
+	}
+
+	if (lim.applyAtAxle) {
+		// Axle-domain: scale to the engine using the current gear ratio. If the ratio is
+		// unknown (neutral/stopped/no gear detection), suppress the limit rather than guess.
+		if (!gearRatio) {
+			return 0;
+		}
+		limit /= gearRatio.Value;
+	}
+
+	return limit;
+}
+
+static float readDriverDemand() {
+	float rpm = Sensor::getOrZero(SensorType::Rpm);
+
+	// Same pedal source and sanitization as the ETB setpoint path.
+	float pedal = Sensor::getOrZero(SensorType::AcceleratorPedal);
+	if (!std::isfinite(pedal) || !(rpm >= 0 && rpm <= 65535)) {
+		return NAN;
+	}
+	pedal = std::clamp(pedal, 0.0f, 100.0f);
+
+	return interpolate3d(
+			config->driverTorqueTable, config->driverTorquePedalBins, pedal, config->driverTorqueRpmBins, rpm);
+}
+
+static float readTorqueLoss(TorqueModel* log) {
+	float rpm = Sensor::getOrZero(SensorType::Rpm);
+
+	// The Y axis is user-selectable (default coolant temperature); fall back to 0 if its
+	// source sensor is unavailable so the lookup still uses the first load column.
+	float loadAxis = readGppwmChannel(engineConfiguration->torqueModel.torqueLossLoadAxis).value_or(0);
+	if (!(loadAxis >= -32768 && loadAxis <= 32767) || !std::isfinite(rpm)) {
+		return NAN;
+	}
+	if (log) {
+		log->m_torqueLossLoadAxisValue = loadAxis;
+	}
+
+	// torqueLossTable is indexed [load][rpm]: load is the row (Y) axis, rpm the column (X).
+	return interpolate3d(config->torqueLossTable, config->torqueLossLoadBins, loadAxis, config->torqueLossRpmBins, rpm);
+}
+
+float TorqueModel::pendingDemand(float lastRequest) {
+	float mass = currentAirMass();
+	if (!(mass > 0)) {
+		return mass;
+	}
+	auto ratio = engine->module<GearDetector>()->getTotalRatioInCurrentGear();
+	if (ratio && (!(ratio.Value > 0) || !std::isfinite(ratio.Value))) {
+		return NAN;
+	}
+	for (size_t i = 0; i < 4; i++) {
+		if (engineConfiguration->torqueLimiters[i].enable && !std::isfinite(evalGenericLimit(i, ratio, nullptr))) {
+			return NAN;
+		}
+	}
+	if (isCutOnlyTractionMode()) {
+		return mass * torquePerGramAir;
+	}
+	// Recheck observable inputs, without re-running the idle governor or advancing its phase.
+	if (!validTorque(readDriverDemand()) || !validTorque(readTorqueLoss(nullptr))) {
+		return NAN;
+	}
+#if EFI_IDLE_CONTROL
+	if (!std::isfinite(engine->triggerCentral.instantRpm.getInstantRpm()) ||
+		!std::isfinite(Sensor::getRate(SensorType::Rpm).value_or(0))) {
+		return NAN;
+	}
+#endif
+	return lastRequest;
 }
 
 void TorqueModelBase::onFastCallback() {
+	auto& observer = engine->tractionController;
+	observer.previewValid = false;
+	engine->tcSession.updateMode();
 	bool fullModel = engineConfiguration->enableTorqueModel;
 	bool cutOnly = isCutOnlyTractionMode();
 	if (!fullModel && !cutOnly) {
+		// Skipping applyTorqueLimits also skips TC's own disable handling: tell it it's off (no fault release or
+		// repeated-fault latch carried into the next enable). Start released on re-enable.
+		engine->tractionController.setDisabled();
+		engine->tractionController.shadowReduction = 0;
+		engine->tractionController.shadowRetard = 0;
+		limitedByTraction = false;
+		m_sparkReductionRequest = 0;
+		m_sparkReductionIndependent = 0;
+		commandSparkReduction(0);
 		return;
 	}
 
-	// for now, 90Nm/gram is an OK hack (phase 4 replaces this scalar with a real model)
-	constexpr float torquePerGramAir = 90;
+	// No usable estimate: release native reduction and park the full model's air command.
+	// Do not retain a previous cut or pass invalid values to packed telemetry.
+	auto reject = [&] {
+		static_cast<torque_model_s&>(*this) = {};
+		// Immediate, fault release included: nothing is handed back on top of a rejected estimate
+		engine->tractionController.setInhibited(TractionController::Reason::InvalidDemand);
+		engine->activeTraction.setInhibited(TractionController::Reason::InvalidDemand);
+		engine->tractionController.shadowReduction = 0;
+		engine->tractionController.shadowRetard = 0;
+		m_sparkReductionIndependent = 0;
+		commandSparkReduction(0);
+		if (fullModel) {
+			commandAirmass(0, 0);
+		}
+	};
 
-	// Forward calculation of current torque: the gross torque the current charge would make at base
-	// spark. In cut-only mode this doubles as the demand (the throttle, not a torque model, sets it).
-	float airmassActual = engine->fuelComputer.sdAirMassInOneCylinder * engine->engineState.cylinderCount;
-	m_airmassActual = airmassActual;
+	float airmassActual = currentAirMass();
 	float grossAtCurrentAir = airmassActual * torquePerGramAir;
+	if (!std::isfinite(airmassActual)) {
+		return reject();
+	}
+	m_airmassActual = airmassActual;
 
 	float grossTorqueRequest;
 	if (fullModel) {
 		float torqueLoss = getTorqueLoss();
+		if (!validTorque(torqueLoss)) {
+			return reject();
+		}
 		m_torqueLoss = torqueLoss;
 
 		// Torque management
 		grossTorqueRequest = calculateGrossTorqueRequest(torqueLoss);
 
 		// Convert to airmass and drive throttle
-		float totalAirmassTarget = grossTorqueRequest / torquePerGramAir;
+		if (!validTorque(grossTorqueRequest)) {
+			return reject();
+		}
+		float totalAirmassTarget = std::max(0.0f, grossTorqueRequest) / torquePerGramAir;
 		m_airmassTarget = totalAirmassTarget;
 
 		// Hand the target off to the airmass path (real impl drives the ETB)
@@ -46,8 +197,12 @@ void TorqueModelBase::onFastCallback() {
 		// and the spark path below enforces the cut. No torque-loss term, no airmass command.
 		m_torqueLoss = 0;
 		m_torqueRequested = grossAtCurrentAir;
-		m_torqueRequestedLimited = applyTorqueLimits(grossAtCurrentAir);
-		grossTorqueRequest = m_torqueRequestedLimited;
+		grossTorqueRequest = applyTorqueLimits(grossAtCurrentAir);
+		if (!validTorque(grossTorqueRequest)) {
+			return reject();
+		}
+		m_torqueRequestedLimited = grossTorqueRequest;
+		grossTorqueRequest = m_torqueRequestedLimited; // Preserve the existing quantized spark demand.
 	}
 
 	// Fast torque limiting via spark. The airmass target above already tracks the limited demand,
@@ -61,21 +216,81 @@ void TorqueModelBase::onFastCallback() {
 	// same air-vs-target gap exists transiently as the manifold drains - there we want the throttle
 	// to handle the drop, not to retard (and needlessly heat the cat) on every lift.
 	float sparkReductionRequest = 0;
+	float independent = 0;
 	if (m_torqueRequestedLimited < m_torqueRequested && grossAtCurrentAir > 0) {
 		// The request is the limited target; their ratio is the fraction of combustion torque spark
 		// has to remove.
 		sparkReductionRequest = std::clamp<float>((grossAtCurrentAir - grossTorqueRequest) / grossAtCurrentAir, 0, 1);
+
+		// The same for the other limits alone: all of it unless traction control is limiting, nothing if only it is
+		independent = sparkReductionRequest;
+		if (limitedByTraction) {
+			bool otherLimit = limitedByEngineMax || limitedByAxleMax || limitedByGenericLimiter1 ||
+							  limitedByGenericLimiter2 || limitedByGenericLimiter3 || limitedByGenericLimiter4;
+			float independentGross = m_torqueLimitedIndependent + (fullModel ? (float)m_torqueLoss : 0.0f);
+			independent = otherLimit ? std::clamp<float>(
+											   (grossAtCurrentAir - independentGross) / grossAtCurrentAir,
+											   0,
+											   sparkReductionRequest)
+									 : 0;
+		}
 	}
+
+	// In a fault release, traction control's part never grows beyond what was last used: not with more air (the
+	// full model's lag compensation), nor once a stronger limit that hid it goes away, nor when a fault came in
+	// before a larger request was used. Nor does the torque it takes away, as a fraction of more torque (D2).
+	float tc = sparkReductionRequest - independent;
+	if (engine->tcSession.generation() && engine->activeTraction.getState() == TractionController::State::FaultRecovery) {
+		auto& actuator = engine->torqueReductionController;
+		tc = std::min(tc, actuator.getConsumedTractionRequest());
+		tc = TorqueReductionController::withinDeficit(tc, actuator.getConsumedTractionDeficit(), grossAtCurrentAir);
+	}
+	sparkReductionRequest = independent + tc;
+
+	// What traction control would add (applied as tc above, unless this is a shadow-only build), for logging
+	{
+		auto& traction = engine->tractionController;
+		traction.previewValid = TcSession::observing() &&
+								traction.getState() != TractionController::State::Inhibited &&
+								traction.getState() != TractionController::State::Disabled &&
+								traction.wheelSpeedAge != 255 && TorqueReductionController::isCalibrationValid();
+		float shadow = 0;
+		float shadowGross = m_tractionShadowLimit + (fullModel ? (float)m_torqueLoss : 0.0f);
+		if (traction.previewValid && m_tractionShadowLimit < m_torqueLimitedIndependent && grossAtCurrentAir > 0) {
+			float total = std::clamp<float>((grossAtCurrentAir - shadowGross) / grossAtCurrentAir, 0, 1);
+			shadow = std::max(0.0f, total - independent);
+		}
+		traction.shadowReduction = 100 * shadow;
+		traction.shadowRetard = shadow > 0 ? TorqueReductionController::previewRetard(independent + shadow) -
+													 TorqueReductionController::previewRetard(independent)
+										   : 0;
+	}
+
+	if (cutOnly && !engine->tcSession.check()) {
+		// Cut-only mode only runs because traction control is enabled. Shadow-only, TC acts on nothing, so neither do
+		// the other limits through it: exactly as with TC disabled
+		sparkReductionRequest = 0;
+		independent = 0;
+	}
+
 	m_sparkReductionRequest = 100 * sparkReductionRequest;
+	m_sparkReductionIndependent = independent;
+	m_sparkReductionGross = grossAtCurrentAir;
 	commandSparkReduction(sparkReductionRequest);
 }
 
 float TorqueModelBase::calculateGrossTorqueRequest(float torqueLoss) {
 	// Collect demands
 	float driverTorqueDemand = driverDemand();
+	if (!validTorque(driverTorqueDemand)) {
+		return NAN;
+	}
 	m_driverTorqueDemand = driverTorqueDemand;
 
 	auto idleTorqueDemand = idleDemand(driverTorqueDemand);
+	if (idleTorqueDemand && !(idleTorqueDemand.Value >= -200 && idleTorqueDemand.Value <= 200)) {
+		return NAN;
+	}
 	m_idleTorqueDemand = idleTorqueDemand.value_or(0);
 
 	// Arbitrate demands: deliver whatever the highest demand asks for.
@@ -85,10 +300,16 @@ float TorqueModelBase::calculateGrossTorqueRequest(float torqueLoss) {
 
 	// Apply any limiting to the requested torque
 	float torqueRequestedLimited = applyTorqueLimits(torqueRequested);
+	if (!validTorque(torqueRequestedLimited)) {
+		return NAN;
+	}
 	m_torqueRequestedLimited = torqueRequestedLimited;
 
 	// add any torque loss
 	float grossTorque = torqueRequestedLimited + torqueLoss;
+	if (!validTorque(grossTorque)) {
+		return NAN;
+	}
 	m_grossTorque = grossTorque;
 
 	return grossTorque;
@@ -103,17 +324,19 @@ void TorqueModel::commandAirmass(float totalAirmassTarget, float actualAirmassPe
 }
 
 void TorqueModel::commandSparkReduction(float reductionFraction) {
-	engine->torqueReductionController.setReductionRequest(reductionFraction);
+	// The actuator holds TC's part to TC's authority when it uses it: in a fault release TC's retard only falls,
+	// its spark cut ends, and it's gone by the deadline. The other limits' part, cut included, is unaffected.
+	engine->tcSession.publish();
+	TractionAuthority tc = engine->activeTraction.getAuthority();
+	tc.sparkOnly = !engineConfiguration->enableTorqueModel;
+	tc.generation = engine->tcSession.generation();
+	tc.grossNm = m_sparkReductionGross;
+	engine->torqueReductionController.setReductionRequest(
+			reductionFraction, std::min(reductionFraction, m_sparkReductionIndependent), tc);
 }
 
 float TorqueModel::driverDemand() const {
-	float rpm = Sensor::getOrZero(SensorType::Rpm);
-
-	// Same pedal source and sanitization as the ETB setpoint path.
-	float pedal = std::clamp<float>(Sensor::get(SensorType::AcceleratorPedal).value_or(0), 0, 100);
-
-	return interpolate3d(
-			config->driverTorqueTable, config->driverTorquePedalBins, pedal, config->driverTorqueRpmBins, rpm);
+	return readDriverDemand();
 }
 
 expected<float> TorqueModel::idleDemand(float driverDemand) {
@@ -147,6 +370,9 @@ expected<float> TorqueModel::idleDemand(float driverDemand) {
 
 	float rpm = engine->triggerCentral.instantRpm.getInstantRpm();
 	float rpmRate = Sensor::getRate(SensorType::Rpm).value_or(0);
+	if (!std::isfinite(rpm) || !std::isfinite(rpmRate) || !std::isfinite(idleState.target.ClosedLoopTarget)) {
+		return NAN;
+	}
 
 	// Clamp the integrator to the configured output authority so it can't wind up past it.
 	m_idleTorquePid.iTermMin = engineConfiguration->torqueModel.idlePid.minValue;
@@ -185,6 +411,9 @@ float TorqueModel::applyTorqueLimits(const float torqueRequested) {
 	// getTotalRatioInCurrentGear returns unexpected if not configured, in neutral, or stopped
 	auto gearRatio = engine->module<GearDetector>()->getTotalRatioInCurrentGear();
 	if (gearRatio) {
+		if (!(gearRatio.Value > 0) || !std::isfinite(gearRatio.Value)) {
+			return NAN;
+		}
 		// For example, 1000Nm axle limit and 8:1 total gear ratio becomes 125Nm engine limit
 		auto axleLimitAtEngine = tm.axleMaximum / gearRatio.Value;
 		LIMITER(axleLimitAtEngine, limitedByAxleMax);
@@ -192,68 +421,40 @@ float TorqueModel::applyTorqueLimits(const float torqueRequested) {
 		limitedByAxleMax = false;
 	}
 
-	auto evalGenericLimit = [&](size_t i) -> float {
-		auto& lim = engineConfiguration->torqueLimiters[i];
-		if (!lim.enable) {
-			m_limiterXAxisValue[i] = 0;
-			m_limiterYAxisValue[i] = 0;
-			m_limiterTorque[i] = 0;
-			return 0;
-		}
-
-		float x = readGppwmChannel(lim.xAxis).value_or(0);
-		float y = readGppwmChannel(lim.yAxis).value_or(0);
-		m_limiterXAxisValue[i] = x;
-		m_limiterYAxisValue[i] = y;
-
-		// Table is indexed [y][x]: y is the row axis, x is the column axis.
-		float limit = interpolate3d(lim.table, lim.yBins, y, lim.xBins, x);
-		m_limiterTorque[i] = limit;
-
-		if (lim.applyAtAxle) {
-			// Axle-domain: scale to the engine using the current gear ratio. If the ratio is
-			// unknown (neutral/stopped/no gear detection), suppress the limit rather than guess.
-			if (!gearRatio) {
-				return 0;
-			}
-			limit /= gearRatio.Value;
-		}
-
-		return limit;
-	};
-
 	// LIMITER evaluates its first arg twice, so cache the per-table lookup first.
-	float limit1 = evalGenericLimit(0);
-	float limit2 = evalGenericLimit(1);
-	float limit3 = evalGenericLimit(2);
-	float limit4 = evalGenericLimit(3);
+	float limit1 = evalGenericLimit(0, gearRatio, this);
+	float limit2 = evalGenericLimit(1, gearRatio, this);
+	float limit3 = evalGenericLimit(2, gearRatio, this);
+	float limit4 = evalGenericLimit(3, gearRatio, this);
+	if (!std::isfinite(limit1) || !std::isfinite(limit2) || !std::isfinite(limit3) || !std::isfinite(limit4)) {
+		return NAN;
+	}
 	LIMITER(limit1, limitedByGenericLimiter1);
 	LIMITER(limit2, limitedByGenericLimiter2);
 	LIMITER(limit3, limitedByGenericLimiter3);
 	LIMITER(limit4, limitedByGenericLimiter4);
 
+	m_torqueLimitedIndependent = result;
+
 	// Traction control: a closed-loop limit producer. It computes its own ceiling (clamped to the
-	// request it's handed), so it runs every tick to stay primed; unexpected means disarmed.
-	if (auto tractionLimit = engine->tractionController.getTorqueLimit(torqueRequested)) {
-		result = std::min(result, tractionLimit.Value);
-		limitedByTraction = tractionLimit.Value < torqueRequested;
-	} else {
-		limitedByTraction = false;
+	// request it's handed), so it runs every tick to stay primed; unexpected means disarmed. It's told the other
+	// limits, so that what they already take away doesn't count as its own.
+	auto preview = engine->tractionController.getTorqueLimit(torqueRequested, result);
+	m_tractionShadowLimit = preview ? std::min(result, preview.Value) : result;
+	limitedByTraction = false;
+	if (engine->tcSession.check()) {
+		auto limit = engine->activeTraction.getTorqueLimit(torqueRequested, result);
+		if (engine->tcSession.check() && limit) {
+			result = std::min(result, limit.Value);
+			limitedByTraction = limit.Value < torqueRequested;
+		}
 	}
 
 	return result;
 }
 
 float TorqueModel::getTorqueLoss() {
-	float rpm = Sensor::getOrZero(SensorType::Rpm);
-
-	// The Y axis is user-selectable (default coolant temperature); fall back to 0 if its
-	// source sensor is unavailable so the lookup still uses the first load column.
-	float loadAxis = readGppwmChannel(engineConfiguration->torqueModel.torqueLossLoadAxis).value_or(0);
-	m_torqueLossLoadAxisValue = loadAxis;
-
-	// torqueLossTable is indexed [load][rpm]: load is the row (Y) axis, rpm the column (X).
-	return interpolate3d(config->torqueLossTable, config->torqueLossLoadBins, loadAxis, config->torqueLossRpmBins, rpm);
+	return readTorqueLoss(this);
 }
 
 percent_t TorqueModel::getThrottleRequest() {

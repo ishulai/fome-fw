@@ -312,6 +312,12 @@ enum class WssToVssMode : uint8_t {
 };
 
 // How traction control forms the slip signal from the four wheel speeds
+enum class TcOperatingMode : uint8_t {
+	Shadow = 0,
+	Disabled = 1,
+	Active = 2,
+};
+
 enum class DrivenSlipMode : uint8_t {
 	// Mean of the driven wheels against the mean of the undriven wheels
 	Average = 0,

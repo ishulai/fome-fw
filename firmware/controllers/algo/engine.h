@@ -255,8 +255,11 @@ public:
 
 	TorqueReductionController torqueReductionController;
 
+	// The published observer never owns actuator authority.
 	TractionController tractionController;
+	TractionController activeTraction;
 	TcSession tcSession;
+	FastOwner fastOwner;
 	efitick_t lastFastStart = 0;
 
 #if EFI_ANTILAG_SYSTEM
@@ -334,6 +337,11 @@ public:
 	float stftCorrection[STFT_BANK_COUNT] = {0};
 
 	void periodicFastCallback();
+
+private:
+	__attribute__((noinline)) void runFastPass();
+
+public:
 	void periodicSlowCallback();
 	void updateSlowSensors();
 	void updateSwitchInputs();

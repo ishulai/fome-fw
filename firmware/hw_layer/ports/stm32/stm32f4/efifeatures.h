@@ -161,6 +161,12 @@
 #define EFI_EMBED_INI_MSD TRUE
 #endif
 
+// Experimental shadow-only traction control (tc/shadow branch): TC runs and logs what it would do, and nothing it works
+// out reaches ignition, spark cut, fuel, boost, the throttle or any other torque limit. Compile time only, no setting.
+#ifndef EFI_TC_SHADOW_ONLY
+#define EFI_TC_SHADOW_ONLY TRUE
+#endif
+
 // Experimental: leave the resident bootloader and the option bytes exactly as found. Skips the automatic OpenBLT
 // replacement (and its boot address writes) and the startup brownout level change, so normal startup writes neither
 // sector 0 nor the option bytes. The OpenBLT application layout and handoff are unchanged. Compile time only.
