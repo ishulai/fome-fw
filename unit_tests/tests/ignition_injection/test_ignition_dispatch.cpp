@@ -10,7 +10,7 @@ class InterceptIgnition final : public Scheduler {
 public:
 	enum class Fault { Revoke, RejectTrailing, RejectRelease, RejectTrailingCutoff };
 
-	explicit InterceptIgnition(Fault fault) : fault(fault) {
+	explicit InterceptIgnition(Fault injectedFault) : fault(injectedFault) {
 		engine->scheduler.setMockExecutor(this);
 	}
 
