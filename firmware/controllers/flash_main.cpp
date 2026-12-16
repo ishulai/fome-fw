@@ -235,8 +235,13 @@ void readFromFlash() {
 			break;
 	}
 
-	// we can only change the state after the CRC check
-	engineConfiguration->byFirmwareVersion = getRusEfiVersion();
+	// The live version channel reports the running firmware independently.
+#if EFI_PRESERVE_RESIDENT_BOOT && EFI_STORAGE_INT_FLASH
+	constexpr bool preserveLoadedVersion = true;
+#else
+	constexpr bool preserveLoadedVersion = false;
+#endif
+	result.applyFirmwareVersion(persistentState, getRusEfiVersion(), preserveLoadedVersion);
 	validateConfiguration();
 }
 

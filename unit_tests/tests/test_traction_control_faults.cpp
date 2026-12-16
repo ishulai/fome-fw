@@ -3689,6 +3689,39 @@ TEST_F(TcPersistence, MatchingAndConflictingSelections) {
 	}
 }
 
+TEST_F(TcPersistence, PreserveLoadedVersionWithoutChangingTheTune) {
+	constexpr int stored = 20250102;
+	constexpr int running = 20260102;
+	for (int invalid : {0, 1, 2}) {
+		SCOPED_TRACE(invalid);
+		prepare(Mode::Shadow);
+		primary.persistentConfiguration.engineConfiguration.byFirmwareVersion = stored;
+		primary.value = crc32(&primary.persistentConfiguration, sizeof(persistent_config_s));
+		memcpy(&backup, &primary, sizeof(backup));
+		if (invalid) {
+			sector(invalid == 1 ? pair.first : pair.second).value ^= 1;
+		}
+
+		auto loaded = pair.load(*this, page);
+		ASSERT_EQ(loaded.state, FlashState::Ok);
+		ASSERT_EQ(loaded.redundant, invalid == 0);
+		const auto& expected = invalid == 1 ? backup : primary;
+		loaded.applyFirmwareVersion(page, running, true);
+		EXPECT_EQ(memcmp(&page, &expected, sizeof(page)), 0);
+		EXPECT_EQ(ConfigurationStorage::validate(page), FlashState::Ok);
+
+		// Outside the preserving profile retain the original load behavior.
+		loaded.applyFirmwareVersion(page, running, false);
+		EXPECT_EQ(page.persistentConfiguration.engineConfiguration.byFirmwareVersion, running);
+	}
+	for (auto failure : {FlashState::BlankChip, FlashState::CrcFailed, FlashState::IncompatibleVersion}) {
+		// The loader chose defaults instead of a valid record.
+		page.persistentConfiguration.engineConfiguration.byFirmwareVersion = 0;
+		ConfigurationStorage::LoadResult{failure, false}.applyFirmwareVersion(page, running, true);
+		EXPECT_EQ(page.persistentConfiguration.engineConfiguration.byFirmwareVersion, running);
+	}
+}
+
 TEST_F(TcPersistence, BothActiveWithSameCrcAndDifferentBytes) {
 	prepare(Mode::Active);
 	// These equal-length strings collide under CRC32. A matching mode and

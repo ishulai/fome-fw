@@ -13,6 +13,14 @@ enum class FlashState { Ok, CrcFailed, IncompatibleVersion, BlankChip };
 struct LoadResult {
 	FlashState state;
 	bool redundant;
+
+	// Firmware metadata is part of the tune CRC. The preserving profile leaves
+	// it as saved even when the engine recovered from just one valid copy.
+	void applyFirmwareVersion(Record& record, int runningVersion, bool preserveLoadedVersion) const {
+		if (!preserveLoadedVersion || state != FlashState::Ok) {
+			record.persistentConfiguration.engineConfiguration.byFirmwareVersion = runningVersion;
+		}
+	}
 };
 
 enum class SaveResult { FailedFirst, FailedSecond, Single, Redundant };

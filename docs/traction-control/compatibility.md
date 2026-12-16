@@ -10,6 +10,8 @@ EFI_PRESERVE_RESIDENT_BOOT defaults to FALSE. TRUE suppresses automatic replacem
 
 For the preserving profile, check the linked image for reachable sector-zero and option-byte writers. Compare the application boundaries with the loader layout and verify that configuration writes stay inside their assigned regions. This check does not establish physical power-loss recovery.
 
+A preserving build keeps the saved `byFirmwareVersion` field when loading a valid internal flash record, including recovery from one valid copy. This prevents a new build date alone from changing the tune CRC. Default recovery still stamps the current version. Use the live `firmwareVersion` channel or console version query to identify the running build.
+
 ## Legacy internal wideband
 
 With EFI_WIDEBAND_LEGACY_STATUS_CAN2 enabled and the internal wideband selected, expect one extended 0x0EF50000 status message on CAN2 every 50 ms and none on CAN1. Check DLC 2, battery voltage in tenths of a volt and the heater-enable bit. The receiver keeps its startup pump gain. The default three-byte path includes gain. Linked code inspection cannot confirm physical CAN delivery or heater operation.
