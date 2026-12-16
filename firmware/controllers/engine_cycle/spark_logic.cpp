@@ -10,6 +10,7 @@
 #include "spark_logic.h"
 
 #include "event_queue.h"
+#include "flash_interlock.h"
 
 #include "knock_logic.h"
 
@@ -43,9 +44,35 @@ static int getIgnitionPinForIndex(int cylinderIndex, ignition_mode_e ignitionMod
 	}
 }
 
-angle_t OneCylinder::getSparkAngle(angle_t lateAdjustment) const {
+void OneCylinder::setIgnitionTimingBtdc(angle_t deg, const TimingAuthority& authority) {
+	// Publish the advance and the permission that produced it together.
+	chibios_rt::CriticalSectionLocker csl;
+	m_timingAdvance = deg;
+	m_authority = authority;
+}
+
+angle_t OneCylinder::getIgnitionTimingBtdc() const {
+	chibios_rt::CriticalSectionLocker csl;
+	if (m_authority.sessionRetard && engine->tcSession.generation() != m_authority.generation) {
+		return m_timingAdvance + m_authority.sessionRetard;
+	}
+	if (m_authority.tractionRetard && getTimeNowNt() >= m_authority.expires) {
+		return m_timingAdvance + m_authority.tractionRetard;
+	}
+	return m_timingAdvance;
+}
+
+angle_t OneCylinder::getNonTractionTimingBtdc() const {
+	chibios_rt::CriticalSectionLocker csl;
+	if (m_authority.sessionRetard && engine->tcSession.generation() != m_authority.generation) {
+		return m_timingAdvance + m_authority.sessionRetard;
+	}
+	return m_timingAdvance + m_authority.tractionRetard;
+}
+
+angle_t OneCylinder::getSparkAngle(angle_t lateAdjustment, bool* clamped) const {
 	// Compute the final ignition timing including all "late" adjustments
-	angle_t finalIgnitionTiming = m_timingAdvance + lateAdjustment;
+	angle_t finalIgnitionTiming = getIgnitionTimingBtdc() + lateAdjustment;
 
 	// 10 ATDC ends up as 710, convert it to -10 so we can log and clamp correctly
 	if (finalIgnitionTiming > 360) {
@@ -56,12 +83,18 @@ angle_t OneCylinder::getSparkAngle(angle_t lateAdjustment) const {
 	// finalIgnitionTiming is deg BTDC
 	// minimumIgnitionTiming limits maximium retard
 	// maximumIgnitionTiming limits maximum advance
+	const auto requested = finalIgnitionTiming;
 	finalIgnitionTiming = std::clamp<float>(
 			finalIgnitionTiming,
 			engineConfiguration->minimumIgnitionTiming,
 			engineConfiguration->maximumIgnitionTiming);
 
-	engine->outputChannels.ignitionAdvanceCyl[m_cylinderNumber] = finalIgnitionTiming;
+	if (clamped) {
+		*clamped = finalIgnitionTiming != requested;
+	}
+	if (std::isfinite(finalIgnitionTiming)) {
+		engine->outputChannels.ignitionAdvanceCyl[m_cylinderNumber] = finalIgnitionTiming;
+	}
 
 	return
 			// Negate because timing *before* TDC, and we schedule *after* TDC
@@ -89,10 +122,14 @@ uint16_t IgnitionEvent::calculateIgnitionOutputMask() const {
 	return outputsMask;
 }
 
-angle_t IgnitionEvent::calculateSparkAngle() const {
-	angle_t sparkAngle = engine->cylinders[cylinderNumber].getSparkAngle(
+angle_t IgnitionEvent::unwrappedTarget(bool* clamped) const {
+	return engine->cylinders[cylinderNumber].getSparkAngle(
 			// Pull any extra timing for knock retard
-			-engine->module<KnockController>()->getKnockRetard());
+			-engine->module<KnockController>()->getKnockRetard(), clamped);
+}
+
+angle_t IgnitionEvent::calculateSparkAngle() const {
+	angle_t sparkAngle = unwrappedTarget();
 
 	efiAssert(ObdCode::CUSTOM_SPARK_ANGLE_1, !std::isnan(sparkAngle), "sparkAngle#1", 0);
 	wrapAngle(sparkAngle, "findAngle#2", ObdCode::CUSTOM_ERR_6550);
@@ -112,7 +149,10 @@ static void prepareCylinderIgnitionSchedule(angle_t dwellAngleDuration, floatms_
 	// cylinder just fired
 	event.cylinderNumber = realCylinderNumber;
 
-	auto sparkAngle = event.calculateSparkAngle();
+	event.preparedDuration = dwellAngleDuration;
+	event.preparedTarget = event.unwrappedTarget();
+	auto sparkAngle = event.preparedTarget;
+	wrapAngle(sparkAngle, "findAngle#2", ObdCode::CUSTOM_ERR_6550);
 
 	auto ignitionMode = getCurrentIgnitionMode();
 
@@ -137,18 +177,32 @@ static void prepareCylinderIgnitionSchedule(angle_t dwellAngleDuration, floatms_
 
 using PulseState = SparkPulse::State;
 
+// Sticky across samples. Multiple notices can describe a single pulse.
+enum SparkLimit : uint8_t {
+	Clamped = 1, ShortLead = 2, Minimum = 4, Cutoff = 8,
+	InFlightChange = 16, Rejected = 32, PhaseLost = 64, ProtectionAtRisk = 128
+};
+
+static void notice(uint8_t reason) {
+	auto& log = engine->torqueReductionController;
+	log.sparkLimitFlags |= reason;
+	++log.sparkLimitCount;
+}
+
 static void beginPulse(SparkPulse& pulse, IgnitionContext& ctx, efitick_t deadline) {
 	// A callback is valid only for this use of the slot. All records are
 	// retired synchronously before reuse, including before generation wrap.
 	ctx.generation = (pulse.generation + 1) & 0x3fff;
 	pulse.generation = ctx.generation;
+	pulse.cutoffGeneration = ctx.generation;
 	pulse.mask = ctx.outputsMask;
 	pulse.deadline = deadline;
 	pulse.state = PulseState::Pending;
 }
 
 static bool matches(const SparkPulse& pulse, IgnitionContext ctx) {
-	return pulse.state != PulseState::Idle && pulse.generation == ctx.generation && pulse.mask == ctx.outputsMask;
+	const auto generation = ctx.isOverdwellProtect ? pulse.cutoffGeneration : pulse.generation;
+	return pulse.state != PulseState::Idle && generation == ctx.generation && pulse.mask == ctx.outputsMask;
 }
 
 static void retirePulse(SparkPulse& pulse, scheduling_s& release, uint16_t& owners, IgnitionOutputPin* pins) {
@@ -162,6 +216,8 @@ static void retirePulse(SparkPulse& pulse, scheduling_s& release, uint16_t& owne
 }
 
 static void retirePrimary(IgnitionEvent& event) {
+	engine->ignitionEvents.tracking &= ~(1u << event.cylinderIndex);
+	event.waitingForTooth = false;
 	retirePulse(event.primary, event.sparkEvent.scheduling, engine->ignitionEvents.chargedMask, enginePins.coils);
 	engine->module<TriggerScheduler>()->unschedule(&event.sparkEvent);
 }
@@ -170,12 +226,28 @@ static void retireTrailing(IgnitionEvent& event) {
 	retirePulse(event.trailing, event.trailingSparkFire, engine->ignitionEvents.trailingMask, enginePins.trailingCoils);
 }
 
+bool IgnitionEventList::isQuiescent() const {
+	if (chargedMask || trailingMask || tracking) {
+		return false;
+	}
+	for (const auto& event : elements) {
+		if (event.primary.state != PulseState::Idle || event.trailing.state != PulseState::Idle ||
+			event.primary.charge.action || event.sparkEvent.scheduling.action ||
+			event.trailing.charge.action || event.trailingSparkFire.action || event.waitingForTooth) {
+			return false;
+		}
+	}
+	return true;
+}
+
 void IgnitionEventList::discardPhase() {
 	chibios_rt::CriticalSectionLocker csl;
 	isReady = false;
+	tracking = 0;
 	for (auto& event : elements) {
 		// No new edges from an old plan except to discharge an owned coil.
 		event.sparksRemaining = 0;
+		event.waitingForTooth = false;
 		if (event.trailing.state != PulseState::Idle && event.trailing.state != PulseState::Charging) {
 			retireTrailing(event);
 		}
@@ -190,6 +262,15 @@ void IgnitionEventList::discardPhase() {
 		}
 
 		event.finishingOldPlan = true;
+		notice(PhaseLost | ProtectionAtRisk);
+	}
+	// A timer insertion may dispatch another already-due HIGH inline.
+	// Finish retiring the entire old phase before the first insertion.
+	for (auto& event : elements) {
+		auto& pulse = event.primary;
+		if (pulse.state != PulseState::Charging) {
+			continue;
+		}
 		// Keep an existing absolute release (including an underdwell retry).
 		// A queued angle must not be interpreted in a different phase after
 		// resync. Convert it using the pre-error tooth clock, never the bad
@@ -198,7 +279,10 @@ void IgnitionEventList::discardPhase() {
 		if (scheduler->unschedule(&event.sparkEvent)) {
 			auto predicted = scheduler->predictRelease(event.sparkEvent, pulse.deadline);
 			if (predicted > getTimeNowNt() && predicted < pulse.deadline) {
-				engine->scheduler.schedule("finish spark", &event.sparkEvent.scheduling, predicted, event.sparkEvent.action);
+				if (!engine->scheduler.schedule("finish spark", &event.sparkEvent.scheduling, predicted,
+												event.sparkEvent.action)) {
+					notice(Rejected);
+				}
 			}
 		}
 	}
@@ -207,8 +291,24 @@ void IgnitionEventList::discardPhase() {
 void IgnitionEventList::invalidate(uint16_t primary, uint16_t trailing) {
 	chibios_rt::CriticalSectionLocker csl;
 	isReady = false;
+	const bool reset = primary == UINT16_MAX && trailing == UINT16_MAX;
+	if (reset) {
+		haveTooth = false;
+	}
 	for (auto& event : elements) {
+		if (reset) {
+			event.consumed = false;
+		}
+		if (event.waitingForTooth) {
+			event.waitingForTooth = false;
+			tracking &= ~(1u << event.cylinderIndex);
+		}
+		// A delayed copy can still be waiting even after the main LOW.
+		if (event.trailing.state == PulseState::Pending && (event.primary.mask & primary)) {
+			retireTrailing(event);
+		}
 		if (event.primary.state != PulseState::Idle && (event.primary.mask & primary)) {
+			notice(PhaseLost | ProtectionAtRisk);
 			retirePrimary(event);
 		}
 		if (event.trailing.state != PulseState::Idle && (event.trailing.mask & trailing)) {
@@ -221,14 +321,17 @@ void IgnitionEventList::invalidate(uint16_t primary, uint16_t trailing) {
 // Never publish HIGH unless the independent release was accepted and is
 // still in the future. A companion cannot reset another pulse's dwell.
 static bool armCutoff(SparkPulse& pulse, IgnitionContext ctx, uint16_t& owners, void (*release)(IgnitionContext)) {
-	if (!engineConfiguration->isIgnitionEnabled || !getLimpManager()->allowIgnition() ||
+	if (FlashInterlock::busy() || !engineConfiguration->isIgnitionEnabled || !getLimpManager()->allowIgnition() ||
 		(owners & pulse.mask) || getTimeNowNt() >= pulse.deadline) {
+		notice(Rejected);
 		return false;
 	}
 
 	ctx.isOverdwellProtect = true;
 	if (!engine->scheduler.schedule("overdwell", &pulse.charge, pulse.deadline, {release, ctx}) ||
-		!matches(pulse, ctx) || getTimeNowNt() >= pulse.deadline || (owners & pulse.mask)) {
+		!matches(pulse, ctx) || getTimeNowNt() >= pulse.deadline || (owners & pulse.mask) ||
+		FlashInterlock::busy() || !engineConfiguration->isIgnitionEnabled || !getLimpManager()->allowIgnition()) {
+		notice(Rejected);
 		return false;
 	}
 
@@ -243,6 +346,7 @@ static void fireTrailingSpark(IgnitionContext ctx) {
 	if (matches(event.trailing, ctx)) {
 		if (ctx.isOverdwellProtect && event.trailing.state == PulseState::Charging) {
 			engine->outputChannels.overdwellSparkCounter++;
+			notice(Cutoff);
 		}
 		retireTrailing(event);
 	}
@@ -255,7 +359,7 @@ static void chargeTrailingSpark(IgnitionContext ctx) {
 	if (!matches(pulse, ctx) || pulse.state != PulseState::Pending) {
 		return;
 	}
-	if (!engineConfiguration->enableTrailingSparks ||
+	if (FlashInterlock::busy() || !engineConfiguration->enableTrailingSparks ||
 		!armCutoff(pulse, ctx, engine->ignitionEvents.trailingMask, fireTrailingSpark)) {
 		if (matches(pulse, ctx)) {
 			retireTrailing(event);
@@ -272,14 +376,17 @@ static void startTrailing(IgnitionEvent& event, IgnitionContext ctx, efitick_t n
 	if (!engineConfiguration->enableTrailingSparks || event.trailing.state != PulseState::Idle) {
 		return;
 	}
-	auto start = getTimeAfterAngle(now, engine->engineState.trailingSparkAngle);
-	if (start < now) {
+	const float ticks = USF2NT(engine->rpmCalculator.oneDegreeUs * engine->engineState.trailingSparkAngle);
+	if (!(engine->rpmCalculator.oneDegreeUs > 0 && ticks >= 0 && ticks < static_cast<float>(INT32_MAX))) {
+		notice(Rejected);
 		return;
 	}
+	auto start = now + static_cast<int32_t>(ticks);
 	event.trailingDelay = start - now;
 	ctx.outputsMask = 1u << event.cylinderNumber;
 	beginPulse(event.trailing, ctx, event.primary.deadline + event.trailingDelay);
 	if (!engine->scheduler.schedule("trailing", &event.trailing.charge, start, {chargeTrailingSpark, ctx})) {
+		notice(Rejected);
 		retireTrailing(event);
 	}
 }
@@ -293,12 +400,16 @@ static void finishTrailing(IgnitionEvent& event, IgnitionContext ctx, efitick_t 
 	ctx.isOverdwellProtect = false;
 	if (!engine->scheduler.schedule("trailing fire", &event.trailingSparkFire, now + event.trailingDelay,
 									{fireTrailingSpark, ctx})) {
-		retireTrailing(event);
+		notice(Rejected);
+		if (matches(event.trailing, ctx) && event.trailing.state != PulseState::Charging) {
+			retireTrailing(event);
+		}
 	}
 }
 
 static bool scheduleCharge(IgnitionEvent& event, IgnitionContext& ctx, efitick_t start, float dwellMs) {
 	if (!std::isfinite(dwellMs) || dwellMs <= 0 || MSF2NT(1.5f * dwellMs) >= static_cast<float>(UINT32_MAX)) {
+		notice(Rejected);
 		return false;
 	}
 
@@ -306,15 +417,183 @@ static bool scheduleCharge(IgnitionEvent& event, IgnitionContext& ctx, efitick_t
 	// longer. Neither tooth arrival nor minimum dwell may extend this time.
 	auto deadline = start + (uint32_t)MSF2NT(1.5f * dwellMs);
 	if (deadline <= getTimeNowNt()) {
+		notice(Rejected);
 		return false;
 	}
 
 	beginPulse(event.primary, ctx, deadline);
 	if (!engine->scheduler.schedule("dwell", &event.primary.charge, start, {turnSparkPinHigh, ctx})) {
+		notice(Rejected);
 		retirePrimary(event);
 		return false;
 	}
 	return matches(event.primary, ctx);
+}
+
+void IgnitionEventList::releaseFailed(AngleBasedEvent* timer) {
+	chibios_rt::CriticalSectionLocker csl;
+	for (auto& event : elements) {
+		if (&event.sparkEvent == timer) {
+			notice(Rejected | ProtectionAtRisk);
+			event.sparksRemaining = 0;
+			if (event.primary.state != PulseState::Charging) {
+				retirePrimary(event);
+			}
+			return;
+		}
+	}
+}
+
+// Unwrapped distance to this specific TDC's spark. In particular, a target
+// which moved behind us must not be queued nearly a whole cycle later.
+static float distanceToTarget(const IgnitionEvent& event) {
+	const auto& list = engine->ignitionEvents;
+	const auto turns = static_cast<int32_t>(event.passage - list.turn);
+	return event.target + 360.0f * turns - list.tooth.currentEngPhase.angle;
+}
+
+static void scheduleRelease(IgnitionEvent& event, IgnitionContext ctx) {
+	auto& list = engine->ignitionEvents;
+	const auto distance = distanceToTarget(event);
+	const auto target = EngPhase{wrapAngleMethod(event.target + 360.0f * static_cast<int32_t>(event.passage - list.turn))};
+	const action_s release{fireSparkAndPrepareNextSchedule, ctx};
+	if (distance <= 0) {
+		event.sparkEvent.setAngle(target);
+		if (!engine->scheduler.schedule("late spark", &event.sparkEvent.scheduling, getTimeNowNt(), release)) {
+			list.releaseFailed(&event.sparkEvent);
+		}
+	} else {
+		engine->module<TriggerScheduler>()->scheduleOrQueue(&event.sparkEvent, target, release, list.tooth);
+	}
+}
+
+static void consumePassage(IgnitionEvent& event) {
+	event.consumed = true;
+	event.consumedPassage = event.passage;
+}
+
+// The prepared angle identifies a firing opportunity, not an immutable
+// start time. Choose HIGH and LOW together while both can still move.
+static void planPrimary(IgnitionEvent& event, float target, float dwellMs, float preparedOffset = -1) {
+	auto& list = engine->ignitionEvents;
+	const auto& phase = list.tooth;
+	const float clock = list.degreeUs;
+	if (event.primary.state != PulseState::Idle || event.waitingForTooth) {
+		retirePrimary(event);
+	}
+	if (FlashInterlock::busy() || !engineConfiguration->isIgnitionEnabled || !getLimpManager()->allowIgnition() ||
+		!(clock > 0 && std::isfinite(clock) && dwellMs > 0 && std::isfinite(dwellMs) && std::isfinite(target))) {
+		notice(Rejected);
+		consumePassage(event);
+		return;
+	}
+
+	event.target = target;
+	event.intendedDwell = dwellMs;
+	const auto distance = distanceToTarget(event);
+	const float dwellUs = dwellMs * 1000;
+	// Preserve the prepared HIGH exactly when it gives between minimum and
+	// nominal dwell. Allow for float rounding at the nominal boundary.
+	float startOffset = distance - dwellUs / clock;
+	const float preparedLeadUs = (distance - preparedOffset) * clock;
+	if (preparedOffset >= 0 && preparedLeadUs >= 0.8f * dwellUs && preparedLeadUs <= dwellUs + 0.1f) {
+		startOffset = preparedOffset;
+	}
+
+	float toothWidth = phase.nextEngPhase - phase.currentEngPhase;
+	if (toothWidth <= 0) {
+		toothWidth += engine->engineState.engineCycle;
+	}
+	if (startOffset >= toothWidth) {
+		// No output, timer or owner until the start is within the current
+		// tooth. Later teeth can change both the clock and the command.
+		event.waitingForTooth = true;
+		list.tracking |= 1u << event.cylinderIndex;
+		return;
+	}
+
+	if (distance * clock < 0.8f * dwellUs) {
+		notice(ShortLead);
+	}
+	const float ticks = USF2NT(std::max(0.0f, startOffset) * clock);
+	if (!(ticks >= 0 && ticks < static_cast<float>(INT32_MAX))) {
+		notice(Rejected);
+		consumePassage(event);
+		return;
+	}
+	IgnitionContext ctx;
+	ctx.outputsMask = event.calculateIgnitionOutputMask();
+	ctx.eventIndex = event.cylinderIndex;
+	list.tracking |= 1u << event.cylinderIndex;
+	if (scheduleCharge(event, ctx, phase.timestamp + static_cast<int32_t>(ticks), dwellMs)) {
+		scheduleRelease(event, ctx);
+	} else if (event.primary.state == PulseState::Idle && !event.waitingForTooth) {
+		list.tracking &= ~(1u << event.cylinderIndex);
+	}
+}
+
+// Once HIGH, only the normal release may move. Each replacement gets a
+// fresh token. No path here can cancel, replace or extend the cutoff.
+static void retarget(IgnitionEvent& event, float target) {
+	notice(InFlightChange);
+	event.target = target;
+	engine->module<TriggerScheduler>()->unschedule(&event.sparkEvent);
+	engine->scheduler.cancel(&event.sparkEvent.scheduling);
+	IgnitionContext ctx;
+	ctx.outputsMask = event.primary.mask;
+	ctx.eventIndex = event.cylinderIndex;
+	ctx.generation = (event.primary.generation + 1) & 0x3fff;
+	event.primary.generation = ctx.generation;
+	scheduleRelease(event, ctx);
+}
+
+static float readTarget(const IgnitionEvent& event) {
+	bool clamped;
+	const auto target = event.unwrappedTarget(&clamped);
+	if (clamped) {
+		const auto& cylinder = engine->cylinders[event.cylinderNumber];
+		float independent = cylinder.getNonTractionTimingBtdc() - engine->module<KnockController>()->getKnockRetard();
+		if (independent > 360) {
+			independent -= 720;
+		}
+		notice(Clamped | (independent < engineConfiguration->minimumIgnitionTiming ? ProtectionAtRisk : 0));
+	}
+	return target;
+}
+
+void IgnitionEventList::onTooth(const EnginePhaseInfo& phase) {
+	chibios_rt::CriticalSectionLocker csl;
+	if (haveTooth) {
+		if (phase.timestamp == tooth.timestamp && phase.currentEngPhase == tooth.currentEngPhase) {
+			return;
+		}
+		if (phase.currentEngPhase.angle < tooth.currentEngPhase.angle ||
+			(phase.currentEngPhase == tooth.currentEngPhase && tooth.currentEngPhase == tooth.nextEngPhase)) {
+			turn += engine->engineState.engineCycle > 360 ? 2 : 1;
+		}
+	}
+	haveTooth = true;
+	tooth = phase;
+	const float previousClock = degreeUs;
+	degreeUs = engine->rpmCalculator.oneDegreeUs;
+	// An insertion may synchronously finish another tracked event.
+	forEachSetBit(tracking, [&](size_t i) {
+		if (!(tracking & (1u << i))) {
+			return;
+		}
+		auto& event = elements[i];
+		const auto target = readTarget(event);
+		if (event.primary.state == PulseState::Charging) {
+			if (std::isfinite(target) && target != event.target) {
+				retarget(event, target);
+			}
+		} else if (!event.waitingForTooth && !event.primary.charge.action) {
+			retirePrimary(event);
+		} else if (event.waitingForTooth || target != event.target || degreeUs != previousClock ||
+				   event.intendedDwell != engine->ignitionState.getDwell()) {
+			planPrimary(event, target, engine->ignitionState.getDwell());
+		}
+	});
 }
 
 void fireSparkAndPrepareNextSchedule(IgnitionContext ctx) {
@@ -337,17 +616,33 @@ void fireSparkAndPrepareNextSchedule(IgnitionContext ctx) {
 	}
 
 	efitick_t nowNt = getTimeNowNt();
+	if (!ctx.isOverdwellProtect && !ctx.isExtraSpark && nowNt < pulse.deadline &&
+		(engine->ignitionEvents.tracking & (1u << ctx.eventIndex))) {
+		// A request can also arrive between the last tooth and the LOW
+		// callback. A later target still gets any remaining time budget.
+		const auto target = readTarget(event);
+		if (std::isfinite(target) && target != event.target) {
+			if (target > event.target) {
+				retarget(event, target);
+				return;
+			}
+			notice(InFlightChange);
+		}
+	}
 	float actualDwellMs = event.actualDwellTimer.getElapsedSeconds(nowNt) * 1e3;
 	float minDwell = 0.8f * event.intendedDwell;
 	if (!ctx.isOverdwellProtect && nowNt < pulse.deadline && actualDwellMs < minDwell) {
+		notice(Minimum);
 		event.sparksRemaining = 0;
 		float extraTimeUs = std::max(10.0f, (minDwell - actualDwellMs) * 1e3f);
 		// If the minimum cannot be reached in time, let the cutoff win.
 		if (USF2NT(extraTimeUs) < static_cast<float>(UINT32_MAX)) {
 			efitick_t retry = nowNt + (uint32_t)USF2NT(extraTimeUs);
 			if (retry < pulse.deadline) {
-				engine->scheduler.schedule("firing", &event.sparkEvent.scheduling, retry,
-										   {fireSparkAndPrepareNextSchedule, ctx});
+				if (!engine->scheduler.schedule("firing", &event.sparkEvent.scheduling, retry,
+												{fireSparkAndPrepareNextSchedule, ctx})) {
+					notice(Rejected | ProtectionAtRisk);
+				}
 			}
 		}
 		return;
@@ -355,6 +650,7 @@ void fireSparkAndPrepareNextSchedule(IgnitionContext ctx) {
 
 	retirePrimary(event);
 	if (ctx.isOverdwellProtect) {
+		notice(Cutoff | ProtectionAtRisk);
 		engine->outputChannels.overdwellSparkCounter++;
 	}
 #if EFI_UNIT_TEST
@@ -391,7 +687,7 @@ void fireSparkAndPrepareNextSchedule(IgnitionContext ctx) {
 			scheduled = engine->scheduler.schedule("firing", &event.sparkEvent.scheduling, start + extra.dwell,
 												   {fireSparkAndPrepareNextSchedule, ctx});
 			if (!scheduled && matches(event.primary, ctx)) {
-				retirePrimary(event);
+				engine->ignitionEvents.releaseFailed(&event.sparkEvent);
 			}
 		}
 	}
@@ -410,6 +706,14 @@ void turnSparkPinHigh(IgnitionContext ctx) {
 	}
 
 	bool early = pulse.state == PulseState::EarlyRelease;
+	if (!ctx.isExtraSpark && (engine->ignitionEvents.tracking & (1u << ctx.eventIndex))) {
+		const auto target = readTarget(event);
+		const auto dwellMs = engine->ignitionState.getDwell();
+		if (target != event.target || dwellMs != event.intendedDwell) {
+			planPrimary(event, target, dwellMs);
+			return;
+		}
+	}
 	if (!armCutoff(pulse, ctx, engine->ignitionEvents.chargedMask, fireSparkAndPrepareNextSchedule)) {
 		if (matches(pulse, ctx)) {
 			retirePrimary(event);
@@ -418,6 +722,9 @@ void turnSparkPinHigh(IgnitionContext ctx) {
 	}
 
 	efitick_t nowNt = getTimeNowNt();
+	if (!ctx.isExtraSpark) {
+		consumePassage(event);
+	}
 	event.actualDwellTimer.reset(nowNt);
 	forEachSetBit(ctx.outputsMask, [](size_t idx) { enginePins.coils[idx].setHigh(); });
 
@@ -434,47 +741,93 @@ void turnSparkPinHigh(IgnitionContext ctx) {
 	}
 }
 
-static void scheduleSparkEvent(
-		bool limitedSpark,
-		IgnitionEvent& event,
-		float dwellMs,
-		EngPhase dwellAngle,
-		EngPhase sparkAngle,
-		const EnginePhaseInfo& phase) {
-	float angleOffset = dwellAngle - phase.currentEngPhase;
-	if (angleOffset < 0) {
-		angleOffset += engine->engineState.engineCycle;
+// Locate either an ordinary or an odd-cylinder wasted start. Return the
+// offset and the unwrapped turn on which this slot's TDC occurs.
+static bool locateStart(
+		float start, float duration, float target, bool odd, float& offset, uint32_t& passage) {
+	const auto& list = engine->ignitionEvents;
+	const auto& phase = list.tooth;
+	if (odd) {
+		const auto second = start < 360 ? start + 360 : start - 360;
+		if (isPhaseInRange(EngPhase{second}, phase)) {
+			start = second;
+		}
+	}
+	if (!isPhaseInRange(EngPhase{start}, phase)) {
+		return false;
+	}
+	offset = start - phase.currentEngPhase.angle;
+	if (offset < 0) {
+		offset += engine->engineState.engineCycle;
+	}
+	// This difference is a whole multiple of 360, including odd wasted
+	// starts and preparations that cross the cycle boundary.
+	const float turnOffset = phase.currentEngPhase.angle + offset + duration - target;
+	if (!(std::abs(turnOffset) < 3600)) {
+		return false;
+	}
+	passage = list.turn + static_cast<int32_t>(std::round(turnOffset / 360));
+	return true;
+}
+
+static bool skipSpark() {
+#if EFI_LAUNCH_CONTROL
+	if (engine->softSparkLimiter.shouldSkip() || engine->torqueReductionSparkLimiter.shouldSkip()) {
+		return true;
+	}
+#if EFI_ANTILAG_SYSTEM
+	if (engine->ALSsoftSparkLimiter.shouldSkip()) {
+		return true;
+	}
+	engine->ALSsoftSparkLimiter.setTargetSkipRatio(engineConfiguration->ALSSkipRatio);
+#endif
+#endif
+	return false;
+}
+
+static void scheduleSparkEvent(bool limitedSpark, IgnitionEvent& event, float dwellMs, bool odd, float duration) {
+	auto& list = engine->ignitionEvents;
+	if (event.waitingForTooth || event.primary.state != PulseState::Idle) {
+		return;
+	}
+	float offset;
+	uint32_t passage;
+	if (!locateStart(event.dwellAngle, event.preparedDuration, event.preparedTarget, odd, offset, passage)) {
+		// A newly advanced target (including TC retirement) may need a
+		// start on an earlier tooth. Do not wait for a stale opportunity.
+		const auto liveTarget = event.unwrappedTarget();
+		if (!std::isfinite(liveTarget) || duration > engine->engineState.engineCycle) {
+			return;
+		}
+		const auto start = wrapAngleMethod(liveTarget - duration);
+		if (!locateStart(start, duration, liveTarget, odd, offset, passage)) {
+			return;
+		}
 	}
 
 	chibios_rt::CriticalSectionLocker csl;
-	// A cancelled pending HIGH has no cutoff and no owner. Do not let
-	// its angle entry or a consumed early release block the next cycle.
-	if ((event.primary.state == PulseState::Pending || event.primary.state == PulseState::EarlyRelease) &&
-		!event.primary.charge.action) {
-		retirePrimary(event);
-	}
-	if (event.primary.state != PulseState::Idle || !engine->ignitionEvents.isReady) {
+	if (FlashInterlock::busy() || !list.isReady || event.waitingForTooth || event.primary.state != PulseState::Idle ||
+		(event.consumed && event.consumedPassage == passage)) {
 		return;
 	}
 
+	event.passage = passage;
+	if (skipSpark()) {
+		consumePassage(event);
+		return;
+	}
 	engine->engineState.sparkCounter++;
 	event.wasSparkLimited = limitedSpark;
 	if (limitedSpark || !std::isfinite(event.sparkDwell) || event.sparkDwell <= 0) {
-		// No unowned LOW, stale dwell report, or knock window on a cut.
+		// A cut consumes the passage even if timing changes before TDC.
+		consumePassage(event);
 		prepareCylinderIgnitionSchedule(engine->ignitionState.dwellAngle, dwellMs, event);
 		return;
 	}
 
-	IgnitionContext ctx;
-	ctx.outputsMask = event.calculateIgnitionOutputMask();
-	ctx.eventIndex = event.cylinderIndex;
 	event.sparksRemaining = engine->engineState.multispark.count;
-	event.intendedDwell = event.sparkDwell;
 	event.finishingOldPlan = false;
-	if (scheduleCharge(event, ctx, getTimeAfterAngle(phase.timestamp, angleOffset), dwellMs)) {
-		engine->module<TriggerScheduler>()->scheduleOrQueue(
-				&event.sparkEvent, sparkAngle, {fireSparkAndPrepareNextSchedule, ctx}, phase);
-	}
+	planPrimary(event, readTarget(event), dwellMs, offset);
 }
 
 void initializeIgnitionActions() {
@@ -536,77 +889,17 @@ void onTriggerEventSparkLogic(const EnginePhaseInfo& phase) {
 		prepareIgnitionSchedule();
 	}
 
-	/**
-	 * Ignition schedule is defined once per revolution
-	 * See initializeIgnitionActions()
-	 */
-
-	// Only apply odd cylinder count wasted logic if:
-	// - odd cyl count
-	// - current mode is wasted spark
-	// - four stroke
-	bool enableOddCylinderWastedSpark =
-			engine->engineState.useOddFireWastedSpark && getCurrentIgnitionMode() == IM_WASTED_SPARK;
-
-	if (engine->ignitionEvents.isReady) {
-		for (size_t i = 0; i < engine->engineState.cylinderCount; i++) {
-			auto& event = engine->ignitionEvents.elements[i];
-
-			angle_t dwellAngle = event.dwellAngle;
-
-			angle_t sparkAngleAdjust = 0;
-
-			bool isOddCylWastedEvent = false;
-			if (enableOddCylinderWastedSpark) {
-				auto dwellAngleWastedEvent = dwellAngle + 360;
-				if (dwellAngleWastedEvent > 720) {
-					dwellAngleWastedEvent -= 720;
-				}
-
-				// Check whether this event hits 360 degrees out from now (ie, wasted spark),
-				// and if so, twiddle the dwell and spark angles so it happens now instead
-				isOddCylWastedEvent = isPhaseInRange(EngPhase{dwellAngleWastedEvent}, phase);
-
-				if (isOddCylWastedEvent) {
-					dwellAngle = dwellAngleWastedEvent;
-
-					sparkAngleAdjust = 360;
-				}
-			}
-
-			if (!isOddCylWastedEvent && !isPhaseInRange(EngPhase{dwellAngle}, phase)) {
-				continue;
-			}
-
-			angle_t sparkAngle = sparkAngleAdjust + event.calculateSparkAngle();
-			if (sparkAngle > 720) {
-				sparkAngle -= 720;
-			}
-			if (std::isnan(sparkAngle)) {
-				warning(ObdCode::CUSTOM_ADVANCE_SPARK, "NaN advance");
-				continue;
-			}
-
-#if EFI_LAUNCH_CONTROL
-			if (engine->softSparkLimiter.shouldSkip()) {
-				continue;
-			}
-
-			if (engine->torqueReductionSparkLimiter.shouldSkip()) {
-				continue;
-			}
-#endif // EFI_LAUNCH_CONTROL
-
-#if EFI_ANTILAG_SYSTEM && EFI_LAUNCH_CONTROL
-			if (engine->ALSsoftSparkLimiter.shouldSkip()) {
-				continue;
-			}
-			auto ALSSkipRatio = engineConfiguration->ALSSkipRatio;
-			engine->ALSsoftSparkLimiter.setTargetSkipRatio(ALSSkipRatio);
-#endif // EFI_ANTILAG_SYSTEM
-
-			scheduleSparkEvent(limitedSpark, event, dwellMs, {dwellAngle}, {sparkAngle}, phase);
-		}
+	auto& list = engine->ignitionEvents;
+	// Normally observed by TriggerScheduler before any timer handoff.
+	// Also handle direct ignition dispatch on initial synchronization.
+	list.onTooth(phase);
+	if (!list.isReady || !(list.degreeUs > 0 && std::isfinite(list.degreeUs))) {
+		return;
+	}
+	const bool odd = engine->engineState.useOddFireWastedSpark && getCurrentIgnitionMode() == IM_WASTED_SPARK;
+	const float duration = 1000.0f * dwellMs / list.degreeUs;
+	for (size_t i = 0; i < engine->engineState.cylinderCount; i++) {
+		scheduleSparkEvent(limitedSpark, list.elements[i], dwellMs, odd, duration);
 	}
 }
 

@@ -37,6 +37,8 @@ struct SparkPulse {
 	enum class State : uint8_t { Idle, Pending, EarlyRelease, Charging };
 	State state = State::Idle;
 	uint16_t generation = 0;
+	// A retargeted normal release cannot invalidate the hard deadline.
+	uint16_t cutoffGeneration = 0;
 	uint16_t mask = 0;
 	efitick_t deadline;
 	scheduling_s charge;
@@ -47,6 +49,7 @@ public:
 	uint16_t calculateIgnitionOutputMask() const;
 
 	angle_t calculateSparkAngle() const;
+	angle_t unwrappedTarget(bool* clamped = nullptr) const;
 
 	SparkPulse primary;
 	AngleBasedEvent sparkEvent;
@@ -60,6 +63,16 @@ public:
 
 	floatms_t sparkDwell = 0;
 	float dwellAngle = 0;
+	float preparedDuration = 0;
+	float preparedTarget = 0;
+
+	// For a firing slot, the same mechanical passage can straddle angle
+	// zero. Nominal TDC is independent of the timing or dwell command.
+	uint32_t passage = 0;
+	uint32_t consumedPassage = 0;
+	bool consumed = false;
+	bool waitingForTooth = false;
+	float target = 0;
 
 	// this timer allows us to measure actual dwell time
 	Timer actualDwellTimer;
@@ -87,6 +100,15 @@ public:
 	uint16_t chargedMask = 0;
 	uint16_t trailingMask = 0;
 	bool isReady = false;
+	uint16_t tracking = 0;
+	EnginePhaseInfo tooth{};
+	float degreeUs = 0;
+	uint32_t turn = 0;
+	bool haveTooth = false;
+
+	void onTooth(const EnginePhaseInfo& phase);
+	void releaseFailed(AngleBasedEvent* timer);
+	bool isQuiescent() const;
 
 	// Discard obsolete angle plans while finishing coils already charging.
 	void discardPhase();

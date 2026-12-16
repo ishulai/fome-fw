@@ -58,7 +58,9 @@ bool KnockControllerBase::onKnockSenseCompleted(
 		m_knockCount++;
 		m_lastKnockTimer.reset(lastKnockTime);
 
-		auto baseTiming = engine->cylinders[cylinderNumber].getIgnitionTimingBtdc();
+		// TC can disappear before the next spark. Do not let a temporary
+		// traction request reduce the independent response to knock.
+		auto baseTiming = engine->cylinders[cylinderNumber].getNonTractionTimingBtdc();
 
 		// TODO: 20 configurable? Better explanation why 20?
 		auto distToMinimum = baseTiming - (-20);

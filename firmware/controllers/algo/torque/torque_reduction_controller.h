@@ -42,6 +42,15 @@ struct TorqueReductionOutput {
 	float cutFraction = 0;
 };
 
+// Unrounded components of an already consumed request. The ignition IRQ
+// can retire TC without running the controller or modifying its history.
+struct TimingAuthority {
+	float tractionRetard = 0;
+	float sessionRetard = 0;
+	uint32_t generation = 0;
+	efitick_t expires = 0;
+};
+
 class TorqueReductionController : public torque_reduction_state_s {
 public:
 	// At the start of automatic qualification under exclusive ownership. Never borrow release credit.
@@ -88,6 +97,13 @@ public:
 	// Called once per ignition pass: evaluates the current request, publishes logged
 	// state, arms the cut limiter, and returns the spark retard to apply.
 	angle_t update();
+
+	// Called by the same fast pass immediately after update(). In spark-only
+	// mode the session also owns any limits introduced by that mode alone.
+	TimingAuthority timingAuthority(float totalRetard) const {
+		return {m_tcRetardConsumed, m_tc.sparkOnly ? totalRetard : m_tcRetardConsumed,
+				m_tc.generation, m_tc.expiresNt};
+	}
 
 private:
 	struct Curve {

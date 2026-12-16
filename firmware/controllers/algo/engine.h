@@ -138,16 +138,12 @@ public:
 	// **************************
 	//         Ignition
 	// **************************
-	void setIgnitionTimingBtdc(angle_t deg) {
-		m_timingAdvance = deg;
-	}
-
-	angle_t getIgnitionTimingBtdc() const {
-		return m_timingAdvance;
-	}
+	void setIgnitionTimingBtdc(angle_t deg, const TimingAuthority& authority = {});
+	angle_t getIgnitionTimingBtdc() const;
+	angle_t getNonTractionTimingBtdc() const;
 
 	// Get angle of the spark firing in engine cycle coordinates, relative to #1 TDC
-	angle_t getSparkAngle(angle_t lateAdjustment) const;
+	angle_t getSparkAngle(angle_t lateAdjustment, bool* clamped = nullptr) const;
 
 private:
 	bool m_valid = false;
@@ -164,6 +160,7 @@ private:
 
 	// 10 means 10 degrees BTDC
 	angle_t m_timingAdvance = 0;
+	TimingAuthority m_authority;
 };
 
 union IgnitionContext;

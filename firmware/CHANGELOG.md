@@ -46,6 +46,8 @@ or
 ### Fixed
  - Keep coil charging time bounded when spark timing changes or a trigger tooth arrives early. Preserve in-flight spark timing across decoder errors when a valid release is available.
  - Recover an STM32 scheduler compare that expires while its interrupt is being enabled.
+ - Move the start of coil charging with the requested spark angle and prevent a second primary spark for the same cylinder passage. Log spark scheduling limits separately from commanded retard.
+ - Keep knock response independent of temporary traction retard and retire stale traction timing when permission changes.
  - Mark the shared BusFault entry as a Thumb function on Cortex-M7.
  - Reject invalid inverse throttle flow and park the air request and trim on invalid dispatcher inputs.
  - Bound airflow telemetry and report invalid torque inputs without changing the fuel calculation.

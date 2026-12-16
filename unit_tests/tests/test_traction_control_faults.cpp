@@ -3848,3 +3848,141 @@ TEST_F(TcPersistence, FailedRetryRevokesAndRepairRequalifies) {
 	EXPECT_EQ(rig.last().retard > 0, !EFI_TC_SHADOW_ONLY);
 	EXPECT_NE(engine->tractionController.grantResult, 7);
 }
+
+#include "spark_logic.h"
+#include "knock_logic.h"
+#include "harness/output_recorder.h"
+
+// Between producer ticks the cached cylinder value can still contain a retired
+// intervention. Revoke without another torque update or cylinder write.
+TEST(TcIgnitionAuthority, RevokeBeforeChargeKeepsIndependentKnock) {
+	if (EFI_TC_SHADOW_ONLY) {
+		GTEST_SKIP() << "Requires the Active controller";
+	}
+	for (int revokeUs : {0, 500}) {
+		for (int knock : {0, 10}) {
+			EngineTestHelper eth(engine_type_e::TEST_ENGINE);
+			Rig rig;
+			stFullBite(rig);
+			engineConfiguration->ignitionMode = IM_WASTED_SPARK;
+			engineConfiguration->isIgnitionEnabled = true;
+			engineConfiguration->isInjectionEnabled = false;
+			engineConfiguration->minimumIgnitionTiming = -10;
+			engineConfiguration->maximumIgnitionTiming = 60;
+			prepareOutputSignals();
+			engine->rpmCalculator.oneDegreeUs = 1e6f / 6000;
+			engine->ignitionState.sparkDwell = 3;
+			engine->ignitionState.dwellAngle = 18;
+			for (auto& c : engine->cylinders) {
+				c.setIgnitionTimingBtdc(25);
+			}
+			initializeIgnitionActions();
+			auto tc = stConsume();
+			ASSERT_NEAR(15, tc, .001);
+			auto permission = engine->torqueReductionController.timingAuthority(tc);
+			for (auto& c : engine->cylinders) {
+				c.setIgnitionTimingBtdc(25 - tc, permission);
+			}
+			engine->module<KnockController>()->m_knockRetard = knock;
+			ASSERT_NEAR(10, engine->cylinders[1].getIgnitionTimingBtdc(), .001);
+			EXPECT_NEAR(25, engine->cylinders[1].getNonTractionTimingBtdc(), .001);
+			const auto start = getTimeNowUs();
+			OutputRecorder out;
+			for (int t = 0; t <= 10000; t += 1000) {
+				if (revokeUs > t - 1000 && revokeUs <= t) {
+					eth.setTimeAndInvokeEventsUs(start + revokeUs);
+					engine->tcSession.revoke(TcSession::Stop::Operator);
+					EXPECT_NEAR(25, engine->cylinders[1].getIgnitionTimingBtdc(), .001);
+				}
+				eth.setTimeAndInvokeEventsUs(start + t);
+				float p = 432 + 6 * t / 1000;
+				EnginePhaseInfo phase{getTimeNowNt(), getTriggerCentral()->toTrgPhase({p}),
+									  getTriggerCentral()->toTrgPhase({p + 6}), {p}, {p + 6}};
+				engine->module<TriggerScheduler>()->onEnginePhase(1000, phase);
+				onTriggerEventSparkLogic(phase);
+			}
+			for (int pin : {1, 4}) {
+				auto edges = out.pulses(OutputKind::Coil, pin);
+				ASSERT_EQ(1u, edges.size());
+				const auto& pulse = edges[0];
+				EXPECT_FALSE(pulse.stillActive);
+				EXPECT_GE(pulse.endUs - pulse.startUs, 2399);
+				EXPECT_LE(pulse.endUs - pulse.startUs, 4500);
+				EXPECT_NEAR(knock ? 5500 : 3833, pulse.endUs - start, 2) << revokeUs;
+			}
+			EXPECT_EQ(0, engine->scheduler.size());
+			EXPECT_EQ(0, engine->module<TriggerScheduler>()->getQueueSizeForUnitTest());
+		}
+	}
+}
+
+// A real knock calculation must use the advance that would remain if
+// traction control withdrew between detection and the protected spark.
+TEST(TcIgnitionAuthority, KnockResponseIsIndependentOfTraction) {
+	if (EFI_TC_SHADOW_ONLY) {
+		GTEST_SKIP() << "Requires the Active controller";
+	}
+	EngineTestHelper eth(engine_type_e::TEST_ENGINE);
+	Rig rig;
+	stFullBite(rig);
+	engineConfiguration->knockRetardAggression = 10;
+	engineConfiguration->minimumIgnitionTiming = -10;
+	engineConfiguration->maximumIgnitionTiming = 60;
+	auto tc = stConsume();
+	ASSERT_NEAR(15, tc, .001);
+	auto& cylinder = engine->cylinders[1];
+	cylinder.setIgnitionTimingBtdc(25 - tc, engine->torqueReductionController.timingAuthority(tc));
+	ASSERT_NEAR(10, cylinder.getIgnitionTimingBtdc(), .001);
+	auto& knock = engine->module<KnockController>();
+	knock->m_knockThreshold = 20;
+	knock->m_maximumRetard = 8;
+	ASSERT_TRUE(knock->onKnockSenseCompleted(1, 0, 30, getTimeNowNt()));
+	// 10% of the independent distance between 25 BTDC and 20 ATDC.
+	EXPECT_NEAR(4.5, knock->getKnockRetard(), .001);
+	engine->tcSession.revoke(TcSession::Stop::Operator);
+	EXPECT_NEAR(20.5, cylinder.getIgnitionTimingBtdc() - knock->getKnockRetard(), .001);
+}
+
+TEST(TcCachedTiming, FastLoopToKnockAndPageEdit) {
+	if (EFI_TC_SHADOW_ONLY) {
+		GTEST_SKIP() << "Requires the Active controller";
+	}
+	for (uint8_t requested : {0, 1}) {
+		SCOPED_TRACE(int(requested));
+		EngineTestHelper eth(engine_type_e::TEST_ENGINE);
+		Rig rig;
+		engineConfiguration->timingMode = TM_FIXED;
+		engineConfiguration->fixedTiming = 25;
+		engineConfiguration->minimumIgnitionTiming = -10;
+		engineConfiguration->maximumIgnitionTiming = 60;
+		engineConfiguration->knockRetardAggression = 10;
+		engineConfiguration->injector.flow = 1000;
+		setTable(config->ignTrims[0].table, -2);
+		stFullBite(rig);
+		float mass = 0.15f;
+		stFastInputs(eth, mass);
+		engine->periodicFastCallback();
+		auto& cylinder = engine->cylinders[0];
+		auto& knock = engine->module<KnockController>();
+		ASSERT_NEAR((float)engine->torqueReductionController.tcActualRetard, 15, 0.01);
+		ASSERT_NEAR(cylinder.getIgnitionTimingBtdc(), 8, 0.01);
+
+		// Trigger a real knock callback, then change the mode without
+		// refreshing the actuator or the per-cylinder fast-loop cache.
+		knock->m_knockThreshold = -100;
+		knock->m_maximumRetard = 20;
+		knock->m_knockRetard = 0;
+		ASSERT_TRUE(knock->onKnockSenseCompleted(0, 0, -20, getTimeNowNt()));
+		EXPECT_NEAR(knock->getKnockRetard(), 4.3, 0.01);
+
+		::testing::NiceMock<MockTsChannel> channel;
+		TunerStudio ts;
+		ts.handleWriteChunkCommand(&channel, offsetof(persistent_config_s, tcOperatingMode), 1, &requested);
+		ASSERT_EQ(0u, engine->tcSession.generation());
+		const auto timing = cylinder.getIgnitionTimingBtdc();
+		const auto advance = cylinder.getAngleOffset() - cylinder.getSparkAngle(-knock->getKnockRetard());
+		EXPECT_NEAR(timing, 23, 0.01);
+		EXPECT_NEAR(advance, 18.7, 0.01);
+		EXPECT_EQ(stConsume(), 0);
+	}
+}

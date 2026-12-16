@@ -163,7 +163,9 @@ void EngineState::periodicFastCallback() {
 
 	// Torque-reduction controller: pull timing and arm cylinder cut to bring delivered
 	// torque down to the requested reduction.
-	untrimmedAdvance -= engine->torqueReductionController.update();
+	const auto retard = engine->torqueReductionController.update();
+	const auto authority = engine->torqueReductionController.timingAuthority(retard);
+	untrimmedAdvance -= retard;
 
 	// that's weird logic. also seems broken for two stroke?
 	engine->outputChannels.ignitionAdvance =
@@ -190,7 +192,7 @@ void EngineState::periodicFastCallback() {
 		engine->cylinders[i].setInjectionMass(cycleFuelMass * bankTrim * cylinderTrim);
 
 		engine->cylinders[i].setIgnitionTimingBtdc(
-				untrimmedAdvance + getCylinderIgnitionTrim(i, ignitionTrimInterpolation));
+				untrimmedAdvance + getCylinderIgnitionTrim(i, ignitionTrimInterpolation), authority);
 	}
 
 	shouldUpdateInjectionTiming = getInjectorDutyCycle(rpm) < 90;

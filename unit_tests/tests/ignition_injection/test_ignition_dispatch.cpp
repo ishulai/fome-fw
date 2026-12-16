@@ -1,0 +1,175 @@
+#include "pch.h"
+#include "spark_logic.h"
+#include "harness/output_recorder.h"
+
+namespace {
+// Exercise the real event queue, replacing exactly one scheduling operation.
+// This models a failed insertion or a changed permission before returning
+// from the executor. No ignition callback or pin write is synthesized.
+class InterceptIgnition final : public Scheduler {
+public:
+	enum class Fault { Revoke, RejectTrailing, RejectRelease, RejectTrailingCutoff };
+
+	explicit InterceptIgnition(Fault fault) : fault(fault) {
+		engine->scheduler.setMockExecutor(this);
+	}
+
+	~InterceptIgnition() {
+		engine->scheduler.setMockExecutor(nullptr);
+	}
+
+	bool schedule(const char* msg, scheduling_s* node, efitick_t time, action_s action) override {
+		auto& event = engine->ignitionEvents.elements[4];
+		if ((fault == Fault::RejectTrailing && node == &event.trailingSparkFire) ||
+			(fault == Fault::RejectRelease && node == &event.sparkEvent.scheduling) ||
+			(fault == Fault::RejectTrailingCutoff && node == &event.trailing.charge && !strcmp(msg, "overdwell"))) {
+			intercepts++;
+			return false;
+		}
+		auto& q = engine->scheduler;
+		q.setMockExecutor(nullptr);
+		bool ok = q.schedule(msg, node, time, action);
+		q.setMockExecutor(this);
+		if (fault == Fault::Revoke && node == &event.primary.charge && !strcmp(msg, "overdwell")) {
+			intercepts++;
+			getLimpManager()->fatalError();
+		}
+		return ok;
+	}
+
+	void cancel(scheduling_s* node) override {
+		auto& q = engine->scheduler;
+		q.setMockExecutor(nullptr);
+		q.cancel(node);
+		q.setMockExecutor(this);
+	}
+
+	int intercepts = 0;
+
+private:
+	Fault fault;
+};
+
+EnginePhaseInfo dispatchWindow(float start, float end) {
+	return {getTimeNowNt(), getTriggerCentral()->toTrgPhase({start}), getTriggerCentral()->toTrgPhase({end}),
+			{start}, {end}};
+}
+
+void dispatchSetup() {
+	setTimeNowUs(100000);
+	setCylinderCount(6);
+	engineConfiguration->ignitionMode = IM_WASTED_SPARK;
+	engineConfiguration->isIgnitionEnabled = true;
+	engineConfiguration->isInjectionEnabled = false;
+	engineConfiguration->minimumIgnitionTiming = -10;
+	engineConfiguration->maximumIgnitionTiming = 50;
+	engineConfiguration->enableTrailingSparks = true;
+	engine->engineState.trailingSparkAngle = 6;
+	engine->engineState.multispark.count = 0;
+	prepareOutputSignals();
+	for (int i = 0; i < 6; i++) {
+		enginePins.coils[i].setLow();
+		enginePins.trailingCoils[i].setLow();
+		engine->cylinders[i].setIgnitionTimingBtdc(10);
+	}
+	engine->rpmCalculator.oneDegreeUs = 1e6f / 6000;
+	engine->ignitionState.sparkDwell = 3;
+	engine->ignitionState.dwellAngle = 18;
+	initializeIgnitionActions();
+}
+
+void dispatchIdle() {
+	EXPECT_EQ(0, engine->scheduler.size());
+	EXPECT_EQ(0, engine->module<TriggerScheduler>()->getQueueSizeForUnitTest());
+	EXPECT_EQ(0, engine->ignitionEvents.chargedMask);
+	EXPECT_EQ(0, engine->ignitionEvents.trailingMask);
+	for (int i = 0; i < 6; i++) {
+		EXPECT_FALSE(enginePins.coils[i].getLogicValue());
+		EXPECT_FALSE(enginePins.trailingCoils[i].getLogicValue());
+	}
+}
+} // namespace
+
+TEST(IgnitionDispatch, RecheckPermissionAfterCutoffArm) {
+	EngineTestHelper eth(engine_type_e::TEST_ENGINE);
+	dispatchSetup();
+	OutputRecorder recorder;
+	InterceptIgnition intercept(InterceptIgnition::Fault::Revoke);
+	onTriggerEventSparkLogic(dispatchWindow(450, 474));
+	eth.moveTimeForwardAndInvokeEventsUs(20000);
+	ASSERT_EQ(1, intercept.intercepts);
+	ASSERT_FALSE(getLimpManager()->allowIgnition());
+	EXPECT_TRUE(recorder.pulses(OutputKind::Coil).empty());
+	EXPECT_TRUE(recorder.pulses(OutputKind::TrailingCoil).empty());
+	dispatchIdle();
+}
+
+TEST(IgnitionDispatch, FailedTrailingReleaseDoesNotAdvanceEdge) {
+	// Trailing HIGH at 101333. A failed attempt to queue trailing LOW
+	// during the primary release at 103333 must not itself produce LOW.
+	EngineTestHelper eth(engine_type_e::TEST_ENGINE);
+	dispatchSetup();
+	OutputRecorder recorder;
+	InterceptIgnition intercept(InterceptIgnition::Fault::RejectTrailing);
+	onTriggerEventSparkLogic(dispatchWindow(450, 474));
+	eth.moveTimeForwardAndInvokeEventsUs(20000);
+	ASSERT_EQ(1, intercept.intercepts);
+	auto main = recorder.pulses(OutputKind::Coil, 1);
+	auto copy = recorder.pulses(OutputKind::TrailingCoil, 1);
+	ASSERT_EQ(1u, main.size());
+	ASSERT_EQ(1u, copy.size());
+	EXPECT_FALSE(copy[0].stillActive);
+	EXPECT_NEAR(1000, copy[0].startUs - main[0].startUs, 1);
+	EXPECT_GE(copy[0].endUs, main[0].endUs + 999);
+	EXPECT_LE(copy[0].durationMs(), 4.501f);
+	dispatchIdle();
+}
+
+TEST(IgnitionDispatch, FailedTrailingCutoffDoesNotCharge) {
+	EngineTestHelper eth(engine_type_e::TEST_ENGINE);
+	dispatchSetup();
+	OutputRecorder recorder;
+	InterceptIgnition intercept(InterceptIgnition::Fault::RejectTrailingCutoff);
+	onTriggerEventSparkLogic(dispatchWindow(450, 474));
+	eth.moveTimeForwardAndInvokeEventsUs(20000);
+	ASSERT_EQ(1, intercept.intercepts);
+	EXPECT_TRUE(recorder.pulses(OutputKind::TrailingCoil).empty());
+	for (int pin : {1, 4}) {
+		auto main = recorder.pulses(OutputKind::Coil, pin);
+		ASSERT_EQ(1u, main.size());
+		EXPECT_NEAR(3, main[0].durationMs(), 0.002f);
+	}
+	dispatchIdle();
+}
+
+TEST(IgnitionDispatch, RejectedReleaseLeavesNoUnprotectedHigh) {
+	for (bool sameTooth : {true, false}) {
+		SCOPED_TRACE(sameTooth);
+		EngineTestHelper eth(engine_type_e::TEST_ENGINE);
+		dispatchSetup();
+		engineConfiguration->enableTrailingSparks = false;
+		OutputRecorder recorder;
+		InterceptIgnition intercept(InterceptIgnition::Fault::RejectRelease);
+		onTriggerEventSparkLogic(dispatchWindow(450, sameTooth ? 474 : 456));
+		if (!sameTooth) {
+			eth.moveTimeForwardAndInvokeEventsUs(3000);
+			ASSERT_TRUE(enginePins.coils[1].getLogicValue());
+			engine->module<TriggerScheduler>()->onEnginePhase(1000, dispatchWindow(468, 474));
+		}
+		eth.moveTimeForwardAndInvokeEventsUs(20000);
+		ASSERT_GE(intercept.intercepts, 1);
+		// Before HIGH it is also acceptable to reject the entire event.
+		auto a = recorder.pulses(OutputKind::Coil, 1);
+		auto b = recorder.pulses(OutputKind::Coil, 4);
+		ASSERT_EQ(a.size(), b.size());
+		if (!sameTooth || !a.empty()) {
+			ASSERT_EQ(1u, a.size());
+			EXPECT_EQ(a[0].startUs, b[0].startUs);
+			EXPECT_EQ(a[0].endUs, b[0].endUs);
+			EXPECT_FALSE(a[0].stillActive);
+			EXPECT_GE(a[0].durationMs(), 2.999f);
+			EXPECT_LE(a[0].durationMs(), 4.501f);
+		}
+		dispatchIdle();
+	}
+}

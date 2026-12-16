@@ -34,6 +34,18 @@ void TriggerScheduler::schedule(AngleBasedEvent* event, EngPhase angle, action_s
 	schedule(event, action);
 }
 
+static void dispatchAngle(AngleBasedEvent* event, const EnginePhaseInfo& phase, action_s action) {
+	const float degreeUs = engine->rpmCalculator.oneDegreeUs;
+	const float ticks = USF2NT(degreeUs * event->getAngleFromNow(phase));
+	if (degreeUs > 0 && ticks >= 0 && ticks < static_cast<float>(INT32_MAX) &&
+		engine->scheduler.schedule("angle", &event->scheduling, phase.timestamp + static_cast<int32_t>(ticks), action)) {
+		return;
+	}
+#if EFI_ENGINE_CONTROL
+	engine->ignitionEvents.releaseFailed(event);
+#endif
+}
+
 /**
  * Schedules 'action' to occur at engine cycle angle 'angle'.
  *
@@ -51,7 +63,7 @@ bool TriggerScheduler::scheduleOrQueue(
 		unschedule(event);
 
 		// if we're due now, just schedule the event
-		scheduleByAngle(&event->scheduling, phase.timestamp, event->getAngleFromNow(phase), action);
+		dispatchAngle(event, phase, action);
 
 		return true;
 	} else {
@@ -125,6 +137,12 @@ void TriggerScheduler::onEnginePhase(float rpm, const EnginePhaseInfo& phase) {
 		return;
 	}
 
+#if EFI_ENGINE_CONTROL
+	// A pending start can move when a better speed estimate arrives.
+	// A superseded angle must be retired before selecting due releases.
+	engine->ignitionEvents.onTooth(phase);
+#endif
+
 	// Keep both lists visible to unschedule(). Inserting a due timer can
 	// immediately execute another coil's cutoff, even under the system lock.
 	// A detached local list would resurrect that coil's cancelled release.
@@ -161,7 +179,7 @@ void TriggerScheduler::onEnginePhase(float rpm, const EnginePhaseInfo& phase) {
 		current->next = nullptr;
 		// Replace only the normal timer. The ignition cutoff has separate storage.
 		engine->scheduler.cancel(&current->scheduling);
-		scheduleByAngle(&current->scheduling, phase.timestamp, current->getAngleFromNow(phase), current->action);
+		dispatchAngle(current, phase, current->action);
 	}
 }
 

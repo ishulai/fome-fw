@@ -1,0 +1,129 @@
+#pragma once
+
+// Stall-prone flash operations and coil pulses exclude each other. Acquire
+// under the same short system lock that guards ignition admission. Never
+// keep the lock while waiting on flash, logging or sleeping.
+class FlashInterlock final {
+public:
+	explicit FlashInterlock(bool required) {
+		if (!required) {
+			m_allowed = true;
+			return;
+		}
+
+		chibios_rt::CriticalSectionLocker lock;
+		if (!busy() && !benchPending && quiescent()) {
+			writing = m_owns = m_allowed = true;
+		}
+	}
+
+	~FlashInterlock() {
+		if (m_owns) {
+			chibios_rt::CriticalSectionLocker lock;
+			writing = false;
+		}
+	}
+
+	FlashInterlock(const FlashInterlock&) = delete;
+	FlashInterlock& operator=(const FlashInterlock&) = delete;
+
+	explicit operator bool() const {
+		return m_allowed;
+	}
+
+	// Scheduler callers already hold the system lock. An idle pending burn
+	// or a sleeping bench worker must never block ordinary ignition.
+	static bool busy() {
+		return writing || benchPin;
+	}
+
+#if EFI_ENGINE_CONTROL
+	static bool requestBench() {
+		chibios_rt::CriticalSectionLocker lock;
+		if (busy() || benchPending || !quiescent()) {
+			return false;
+		}
+		benchPending = true;
+		return true;
+	}
+
+	// Cancellation stops further starts. A queued pair owns its slot through
+	// its LOW callback, even if the worker stops before that callback runs.
+	static void finishBench() {
+		chibios_rt::CriticalSectionLocker lock;
+		benchPending = false;
+	}
+
+	static bool pulse(OutputPin* pin, efitick_t start, efitick_t end) {
+		chibios_rt::CriticalSectionLocker lock;
+		if (!benchPending || busy() || !pin || start >= end || end <= getTimeNowNt() || !quiescent()) {
+			return false;
+		}
+		benchPin = pin;
+		benchDeadline = end;
+		const auto id = ++benchId;
+		TimedAction pair[] = {{start, {benchCharge, id}}, {end, {benchRelease, id}}};
+		if (!engine->scheduler.scheduleTogether("spark bench", pair, efi::size(pair))) {
+			benchPin = nullptr;
+			return false;
+		}
+		return true;
+	}
+#endif
+
+private:
+	bool m_owns = false;
+	bool m_allowed = false;
+	static inline bool writing = false;
+	static inline bool benchPending = false;
+	static inline OutputPin* benchPin = nullptr;
+
+	static bool quiescent() {
+#if EFI_ENGINE_CONTROL && EFI_SHAFT_POSITION_INPUT
+		const auto& tc = engine->triggerCentral;
+		// isStopped() also accepts SPINNING_UP at zero RPM.
+		if (engine->rpmCalculator.getState() != STOPPED || engine->rpmCalculator.getCachedRpm() != 0 ||
+			tc.directSelfStimulation || tc.isSpinningJustForWatchdog ||
+			(tc.triggerShape.getSize() && tc.engineMovedRecently())) {
+			return false;
+		}
+#endif
+#if EFI_ENGINE_CONTROL
+		if (engine->isRunningPwmTest || !engine->ignitionEvents.isQuiescent()) {
+			return false;
+		}
+		for (size_t i = 0; i < MAX_CYLINDER_COUNT; i++) {
+			if (enginePins.coils[i].getLogicValue() || enginePins.trailingCoils[i].getLogicValue()) {
+				return false;
+			}
+		}
+#endif
+		return true;
+	}
+
+#if EFI_ENGINE_CONTROL
+	static inline bool benchHigh = false;
+	static inline uintptr_t benchId = 0;
+	static inline efitick_t benchDeadline = 0;
+
+	static void benchCharge(uintptr_t id) {
+		chibios_rt::CriticalSectionLocker lock;
+		if (id == benchId && benchPin && benchPending && !writing && !benchHigh &&
+			getTimeNowNt() < benchDeadline && quiescent()) {
+			benchHigh = true;
+			benchPin->setValue(true);
+		}
+	}
+
+	static void benchRelease(uintptr_t id) {
+		chibios_rt::CriticalSectionLocker lock;
+		if (id == benchId && benchPin) {
+			if (benchHigh) {
+				benchPin->setValue(false);
+			}
+			benchHigh = false;
+			benchPin = nullptr;
+		}
+	}
+#endif
+};

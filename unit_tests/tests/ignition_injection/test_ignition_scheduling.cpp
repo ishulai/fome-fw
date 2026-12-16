@@ -326,7 +326,9 @@ void runTransition(float prepRpm, float rpm, float advance = 18.66f) {
 	OutputRecorder recorder;
 	onTriggerEventSparkLogic(sparkTooth(456, 462));
 	eth.moveTimeForwardAndInvokeEventsUs(20000);
-	// Here 80% of the 6 ms plan exceeds the 1.5 x 3 ms hard limit.
+	// HIGH is already due at this tooth. The release request precedes
+	// 80% of live dwell, so expect precisely the live minimum, not the
+	// old 6 ms minimum or a forced 4.5 ms cutoff.
 	EXPECT_EQ(4u, recorder.writes().size());
 	EXPECT_EQ(0u, recorder.redundantOffCount(OutputKind::Coil));
 	for (int pin : {1, 4}) {
@@ -335,7 +337,8 @@ void runTransition(float prepRpm, float rpm, float advance = 18.66f) {
 		EXPECT_FALSE(pulses.front().stillActive);
 		EXPECT_FALSE(enginePins.coils[pin].getLogicValue());
 		EXPECT_LE(pulses.front().durationMs(), 4.501f);
-		EXPECT_GE(pulses.front().durationMs(), 4.499f);
+		EXPECT_EQ(500000, pulses.front().startUs);
+		EXPECT_NEAR(502400, pulses.front().endUs, 1);
 	}
 	EXPECT_EQ(0, engine->scheduler.size());
 	EXPECT_EQ(0, engine->module<TriggerScheduler>()->getQueueSizeForUnitTest());
@@ -404,7 +407,7 @@ TEST(IgnitionOrder, EqualAndQuantizedDeadlines) {
 				auto pulses = recorder.pulses(OutputKind::Coil, pin);
 				ASSERT_EQ(1u, pulses.size());
 				EXPECT_FALSE(pulses[0].stillActive);
-				EXPECT_EQ(101500, pulses[0].startUs);
+				EXPECT_EQ(100000, pulses[0].startUs);
 				EXPECT_NEAR(2405, pulses[0].endUs - pulses[0].startUs, 6);
 			}
 			EXPECT_EQ(0u, recorder.redundantOffCount(OutputKind::Coil));
@@ -603,7 +606,7 @@ TEST(IgnitionOrder, EarlyTargetOnPreviousTooth) {
 	OutputRecorder recorder;
 	onTriggerEventSparkLogic(sparkTooth(456, 462));
 	eth.moveTimeForwardAndInvokeEventsUs(20000);
-	checkPair(recorder, 101500, 4500);
+	checkPair(recorder, 100000, 2400);
 }
 
 TEST(IgnitionOrder, DecoderFaultPreservesRelease) {
@@ -646,21 +649,32 @@ TEST(IgnitionOrder, DecoderFaultWithoutFurtherTeeth) {
 		eth.moveTimeForwardAndInvokeEventsUs(2600);
 		engine->triggerCentral.triggerState.onTriggerError();
 		eth.moveTimeForwardAndInvokeEventsUs(20000);
-		// Beyond budget, valid projection, or already missed with no usable tooth.
-		checkPair(recorder, 101500, advance == 10 ? 2700 : 4500);
+		if (advance == 0) {
+			// The later coherent start still needs a tooth. Discard it.
+			EXPECT_TRUE(recorder.writes().empty());
+			EXPECT_EQ(0, engine->scheduler.size());
+			EXPECT_EQ(0, engine->module<TriggerScheduler>()->getQueueSizeForUnitTest());
+		} else if (advance == 10) {
+			checkPair(recorder, 101500, 2700);
+		} else {
+			// The projected edge already passed before the error.
+			checkPair(recorder, 100000, 4500);
+		}
 	}
 }
 
 TEST(IgnitionOrder, DecoderFaultDuringMinimumDwellRetry) {
 	EngineTestHelper eth(engine_type_e::TEST_ENGINE);
 	preparePair();
-	engine->cylinders[1].setIgnitionTimingBtdc(16);
+	engine->cylinders[1].setIgnitionTimingBtdc(20);
 	OutputRecorder recorder;
 	onTriggerEventSparkLogic(sparkTooth(456, 474));
-	eth.moveTimeForwardAndInvokeEventsUs(2600);
+	eth.moveTimeForwardAndInvokeEventsUs(1700);
+	ASSERT_TRUE(enginePins.coils[1].getLogicValue());
+	ASSERT_TRUE(engine->ignitionEvents.elements[4].sparkEvent.scheduling.action);
 	engine->triggerCentral.triggerState.onTriggerError();
 	eth.moveTimeForwardAndInvokeEventsUs(20000);
-	checkPair(recorder, 101500, 2400);
+	checkPair(recorder, 100000, 2400);
 }
 
 TEST(IgnitionOrder, DecoderFaultDuringTrailing) {
@@ -743,9 +757,9 @@ TEST(IgnitionOrder, TrailingIsOneDelayedCopyOfMain) {
 }
 
 TEST(IgnitionOrder, RetardAtAndBeyondDwellBudget) {
-	// At 1000 RPM the spare 1.5 ms buys 9 degrees. Measure where the
-	// requested angle ceases to be achievable with this charge start.
-	for (int retard = 0; retard <= 15; retard++) {
+	// Known before HIGH. The two edges must move together, even when the
+	// target exceeds the budget of the old start.
+	for (int retard = 0; retard <= 25; retard++) {
 		EngineTestHelper eth(engine_type_e::TEST_ENGINE);
 		setTimeNowUs(100000);
 		prepareSix(1000, 25, 3);
@@ -755,9 +769,21 @@ TEST(IgnitionOrder, RetardAtAndBeyondDwellBudget) {
 		onTriggerEventSparkLogic(sparkTooth(432, 438));
 		for (int phase = 438; phase <= 492; phase += 6) {
 			eth.moveTimeForwardAndInvokeEventsUs(1000);
-			engine->module<TriggerScheduler>()->onEnginePhase(1000, sparkTooth(phase, phase + 6));
+			auto tooth = sparkTooth(phase, phase + 6);
+			engine->module<TriggerScheduler>()->onEnginePhase(1000, tooth);
+			onTriggerEventSparkLogic(tooth);
 		}
-		checkPair(recorder, 100833, 3000 + std::min(retard, 9) * 1000 / 6);
+		for (int pin : {1, 4}) {
+			auto pulses = recorder.pulses(OutputKind::Coil, pin);
+			ASSERT_EQ(1u, pulses.size());
+			EXPECT_FALSE(pulses[0].stillActive);
+			EXPECT_NEAR(100000 + (5 + retard) * 1000.0 / 6, pulses[0].startUs, 1.01);
+			EXPECT_NEAR(100000 + (23 + retard) * 1000.0 / 6, pulses[0].endUs, 1.01);
+			EXPECT_NEAR(3000, pulses[0].endUs - pulses[0].startUs, 1);
+		}
+		EXPECT_EQ(0u, recorder.redundantOffCount(OutputKind::Coil));
+		EXPECT_EQ(0, engine->scheduler.size());
+		EXPECT_EQ(0, engine->module<TriggerScheduler>()->getQueueSizeForUnitTest());
 	}
 }
 
