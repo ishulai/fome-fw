@@ -802,3 +802,37 @@ TEST(IgnitionOrder, DecoderFaultUsesLastAcceptedTooth) {
 	eth.moveTimeForwardAndInvokeEventsUs(20000);
 	checkPair(recorder, 101500, 3400);
 }
+
+TEST(IgnitionOrder, RetargetInvalidatesReleaseButKeepsOriginalCutoff) {
+	// The original target fits within this tooth. Change the command while charging,
+	// then replay the detached original release after the minimum dwell.
+	for (int extra : {6, 15, 25}) {
+		SCOPED_TRACE(extra);
+		EngineTestHelper eth(engine_type_e::TEST_ENGINE);
+		setTimeNowUs(100000);
+		prepareSix(1000, 25, 3);
+		engine->rpmCalculator.oneDegreeUs = 1e6f / 6000;
+		OutputRecorder pins;
+		auto& event = engine->ignitionEvents.elements[4];
+		auto& log = engine->torqueReductionController;
+		onTriggerEventSparkLogic(sparkTooth(432, 462));
+		eth.moveTimeForwardAndInvokeEventsUs(1000);
+		ASSERT_TRUE(enginePins.coils[1].getLogicValue());
+		const auto deadline = event.primary.deadline;
+		auto original = event.sparkEvent.scheduling.action;
+		ASSERT_TRUE(original);
+		engine->cylinders[1].setIgnitionTimingBtdc(25 - extra);
+		eth.moveTimeForwardAndInvokeEventsUs(2833);
+		EXPECT_EQ(deadline, event.primary.deadline);
+		EXPECT_TRUE(enginePins.coils[1].getLogicValue());
+		original.execute();
+		ASSERT_TRUE(enginePins.coils[1].getLogicValue());
+		ASSERT_TRUE(enginePins.coils[4].getLogicValue());
+		eth.moveTimeForwardAndInvokeEventsUs(12000);
+		checkPair(pins, 100833, extra == 6 ? 4000 : 4500);
+		EXPECT_NE(0, log.sparkLimitFlags & 16);
+		EXPECT_EQ(extra > 9, bool(log.sparkLimitFlags & 8));
+		EXPECT_EQ(extra > 9, bool(log.sparkLimitFlags & 128));
+		EXPECT_NE(0, log.sparkLimitCount);
+	}
+}
