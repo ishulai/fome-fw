@@ -13,3 +13,9 @@ For the preserving profile, check the linked image for reachable sector-zero and
 ## Legacy internal wideband
 
 With EFI_WIDEBAND_LEGACY_STATUS_CAN2 enabled and the internal wideband selected, expect one extended 0x0EF50000 status message on CAN2 every 50 ms and none on CAN1. Check DLC 2, battery voltage in tenths of a volt and the heater-enable bit. The receiver keeps its startup pump gain. The default three-byte path includes gain. Linked code inspection cannot confirm physical CAN delivery or heater operation.
+
+## TunerStudio initialization
+
+Enter throttle, pedal and ETB endpoints manually. The template omits automatic calibration transfers and dependent controls that could overwrite endpoints during project initialization.
+
+Test with an isolated controller mock. Start with a blank project, repeat with matching settings, then select controller settings in a deliberate conflict. Verify unchanged endpoint bytes and no unsolicited write or burn. Project-to-controller synchronization can issue a burn automatically. Check the resulting controller data even if the desktop Difference Report throws an exception.

@@ -30,6 +30,9 @@ or
 
 ## Unreleased
 
+### Breaking Changes
+ - Enter TPS, accelerator pedal and ETB settings manually. Automatic calibration controls are unavailable to prevent startup synchronization from overwriting sensor calibration.
+
 ### Added
  - Enable EFI_PRESERVE_RESIDENT_BOOT to keep the resident bootloader, boot address and startup brownout setting unchanged.
  - Support two-byte internal wideband status on CAN2 with EFI_WIDEBAND_LEGACY_STATUS_CAN2.
