@@ -55,7 +55,9 @@ bool TriggerScheduler::scheduleOrQueue(
 
 		return true;
 	} else {
-		// If not due now, add it to the queue to be scheduled later
+		// The first scheduling tooth may also be the last before a fault.
+		chibios_rt::CriticalSectionLocker csl;
+		rememberTooth(phase);
 		schedule(event, action);
 
 		return false;
@@ -63,32 +65,45 @@ bool TriggerScheduler::scheduleOrQueue(
 }
 
 void TriggerScheduler::schedule(AngleBasedEvent* event, action_s action) {
-	event->action = action;
-
-	{
-		chibios_rt::CriticalSectionLocker csl;
-
-		// TODO: This is O(n), consider some other way of detecting if in a list,
-		// and consider doubly linked or other list tricks.
-
-		if (!assertNotInList(m_angleBasedEventsHead, event)) {
-			// Use Append to retain some semblance of event ordering in case of
-			// time skew.  Thus on events are always followed by off events.
-			LL_APPEND2(m_angleBasedEventsHead, event, next);
-		}
+	chibios_rt::CriticalSectionLocker csl;
+	if (!assertNotInList(m_angleBasedEventsHead, event) && !assertNotInList(m_due, event)) {
+		event->action = action;
+		// Preserve insertion order across the tooth-to-time handoff.
+		LL_APPEND2(m_angleBasedEventsHead, event, next);
 	}
 }
 
-void TriggerScheduler::unschedule(AngleBasedEvent* event) {
+bool TriggerScheduler::unschedule(AngleBasedEvent* event) {
 	chibios_rt::CriticalSectionLocker csl;
+	auto remove = [event](AngleBasedEvent*& head) {
+		for (auto** link = &head; *link; link = &(*link)->next) {
+			if (*link == event) {
+				*link = event->next;
+				event->next = nullptr;
+				return true;
+			}
+		}
+		return false;
+	};
+	return remove(m_angleBasedEventsHead) || remove(m_due);
+}
 
-	if (!m_angleBasedEventsHead) {
-		// LL_DELETE2 dereferences the head, so an empty list has to be handled here
-		return;
+// Snapshot once per tooth with a pending angle. Conversion is only
+// needed on a phase fault, never per cylinder on the normal path.
+void TriggerScheduler::rememberTooth(const EnginePhaseInfo& phase) {
+	m_lastPhase = phase;
+	m_lastDegreeUs = engine->rpmCalculator.oneDegreeUs;
+}
+
+efitick_t TriggerScheduler::predictRelease(const AngleBasedEvent& event, efitick_t limit) const {
+	chibios_rt::CriticalSectionLocker csl;
+	// A missed angle can wrap almost an entire cycle. Fail closed on
+	// invalid clocks and prohibit out-of-range float-to-int conversions.
+	float ticks = USF2NT(event.getAngleFromNow(m_lastPhase) * m_lastDegreeUs);
+	if (ticks > 0 && ticks < static_cast<float>(INT32_MAX)) {
+		return m_lastPhase.timestamp + (int32_t)ticks;
 	}
-
-	// Safe if the event isn't queued - LL_DELETE2 walks to the end and leaves the list alone
-	LL_DELETE2(m_angleBasedEventsHead, event, next);
+	return limit;
 }
 
 void TriggerScheduler::flush() {
@@ -97,6 +112,7 @@ void TriggerScheduler::flush() {
 	// The events themselves are statically allocated and get a fresh 'next' when re-appended,
 	// so dropping the head is enough to empty the queue.
 	m_angleBasedEventsHead = nullptr;
+	m_due = nullptr;
 }
 
 void TriggerScheduler::onEngineStop() {
@@ -109,50 +125,43 @@ void TriggerScheduler::onEnginePhase(float rpm, const EnginePhaseInfo& phase) {
 		return;
 	}
 
-	AngleBasedEvent* keephead = nullptr;
-
+	// Keep both lists visible to unschedule(). Inserting a due timer can
+	// immediately execute another coil's cutoff, even under the system lock.
+	// A detached local list would resurrect that coil's cancelled release.
 	{
 		chibios_rt::CriticalSectionLocker csl;
-
-		keephead = m_angleBasedEventsHead;
-		m_angleBasedEventsHead = nullptr;
-	}
-
-	AngleBasedEvent* current = nullptr;
-	AngleBasedEvent* tmp = nullptr;
-	AngleBasedEvent* keeptail = nullptr;
-
-	LL_FOREACH_SAFE2(keephead, current, tmp, next) {
-		if (current->shouldSchedule(phase)) {
-			// time to fire a spark which was scheduled previously
-
-			// Yes this looks like O(n^2), but that's only over the entire engine
-			// cycle.  It's really O(mn + nn) where m = # of teeth and n = # events
-			// fired per cycle.  The number of teeth outweigh the number of events, at
-			// least for 60-2....  So odds are we're only firing an event or two per
-			// tooth, which means the outer loop is really only O(n).  And if we are
-			// firing many events per teeth, then it's likely the events before this
-			// one also fired and thus the call to LL_DELETE2 is closer to O(1).
-			LL_DELETE2(keephead, current, next);
-
-			scheduling_s* sDown = &current->scheduling;
-
-			// In case this event was scheduled by overdwell protection, cancel it so
-			// we can re-schedule at the correct time
-			engine->scheduler.cancel(sDown);
-
-			scheduleByAngle(sDown, phase.timestamp, current->getAngleFromNow(phase), current->action);
-		} else {
-			keeptail = current; // Used for fast list concatenation
+		if (!m_angleBasedEventsHead) {
+			return;
+		}
+		rememberTooth(phase);
+		auto** tail = &m_due;
+		while (*tail) {
+			tail = &(*tail)->next;
+		}
+		auto** link = &m_angleBasedEventsHead;
+		while (auto* current = *link) {
+			if (!current->shouldSchedule(phase)) {
+				link = &current->next;
+				continue;
+			}
+			*link = current->next;
+			current->next = nullptr;
+			*tail = current;
+			tail = &current->next;
 		}
 	}
 
-	if (keephead) {
+	while (true) {
 		chibios_rt::CriticalSectionLocker csl;
-
-		// Put any new entries onto the end of the keep list
-		keeptail->next = m_angleBasedEventsHead;
-		m_angleBasedEventsHead = keephead;
+		auto* current = m_due;
+		if (!current) {
+			break;
+		}
+		m_due = current->next;
+		current->next = nullptr;
+		// Replace only the normal timer. The ignition cutoff has separate storage.
+		engine->scheduler.cancel(&current->scheduling);
+		scheduleByAngle(&current->scheduling, phase.timestamp, current->getAngleFromNow(phase), current->action);
 	}
 }
 

@@ -261,7 +261,7 @@ void Engine::OnTriggerSynchronizationLost() {
 
 	// Reset injector & ignition scheduling to avoid wrong mode or dwell during restart
 	injectionEvents.invalidate();
-	engine->ignitionEvents.isReady = false;
+	engine->ignitionEvents.invalidate();
 
 	// Notify modules that the engine has stopped
 	engineModules.apply_all([](auto& m) { m.onEngineStop(); });
@@ -336,7 +336,7 @@ void Engine::efiWatchdog() {
 	}
 
 	getTriggerCentral()->isSpinningJustForWatchdog = false;
-	ignitionEvents.isReady = false;
+	ignitionEvents.invalidate();
 
 	efiPrintf("Engine stopped, safing pins");
 

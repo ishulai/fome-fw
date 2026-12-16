@@ -52,3 +52,24 @@ TEST(TriggerScheduler, scheduleByTimeRemovesStaleQueueEntry) {
 	// armed and re-fire the old action in its place
 	ASSERT_EQ(0, engine->module<TriggerScheduler>()->getQueueSizeForUnitTest());
 }
+
+TEST(TriggerScheduler, inlineCancellationDuringDispatch) {
+	EngineTestHelper eth(engine_type_e::TEST_ENGINE);
+	auto& scheduler = engine->module<TriggerScheduler>();
+	AngleBasedEvent first, second;
+	scheduler->schedule(&first, {102}, {doNothing, nullptr});
+	scheduler->schedule(&second, {103}, {doNothing, nullptr});
+	// Inserting the first timer can synchronously run a cutoff that retires
+	// the second event before the trigger scheduler reaches it.
+	testing::NiceMock<MockExecutor> executor;
+	engine->scheduler.setMockExecutor(&executor);
+	using testing::_;
+	EXPECT_CALL(executor, schedule(_, &first.scheduling, _, _)).WillOnce([&](auto, auto, auto, auto) {
+		scheduler->unschedule(&second);
+		return true;
+	});
+	EXPECT_CALL(executor, schedule(_, &second.scheduling, _, _)).Times(0);
+	engine->rpmCalculator.oneDegreeUs = 100;
+	scheduler->onEnginePhase(1000, {getTimeNowNt(), {100}, {110}, {100}, {110}});
+	engine->scheduler.setMockExecutor(nullptr);
+}

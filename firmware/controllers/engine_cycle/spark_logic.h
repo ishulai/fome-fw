@@ -20,7 +20,7 @@ union IgnitionContext {
 		// Then initialize real values
 		outputsMask = 0;
 		eventIndex = 0xF;
-		sparksRemaining = 0;
+		generation = 0;
 		isOverdwellProtect = false;
 		isExtraSpark = false;
 	}
@@ -29,9 +29,8 @@ union IgnitionContext {
 		uint16_t outputsMask : 12;
 		uint8_t eventIndex : 4;
 
-		// How many additional sparks should we fire after the first one?
-		// For single sparks, this should be zero.
-		uint8_t sparksRemaining;
+		// The callback carries a value, never a pointer to a mutable plan.
+		uint16_t generation : 14;
 
 		bool isOverdwellProtect : 1;
 

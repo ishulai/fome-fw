@@ -25,13 +25,21 @@ public:
 	 * Take one event out of the queue, if it's there. For when the event's action has run some
 	 * other way, so its angle shouldn't run it again.
 	 */
-	void unschedule(AngleBasedEvent* event);
+	bool unschedule(AngleBasedEvent* event);
+
+	// Convert an orphaned angle using the last accepted tooth, before a
+	// decoder fault can change the clock or establish a different phase.
+	efitick_t predictRelease(const AngleBasedEvent& event, efitick_t limit) const;
 
 	// For unit tests
 	AngleBasedEvent* getElementAtIndexForUnitTest(int index);
 	int getQueueSizeForUnitTest() const;
 
 private:
+	void rememberTooth(const EnginePhaseInfo& phase);
+	EnginePhaseInfo m_lastPhase{};
+	float m_lastDegreeUs = 0;
+
 	void schedule(AngleBasedEvent* event, action_s action);
 
 	bool assertNotInList(AngleBasedEvent* head, AngleBasedEvent* element);
@@ -43,4 +51,6 @@ private:
 	 * some RAM and probably not needed yet.
 	 */
 	AngleBasedEvent* m_angleBasedEventsHead = nullptr;
+	// Still cancellable while a preceding event dispatches inline.
+	AngleBasedEvent* m_due = nullptr;
 };

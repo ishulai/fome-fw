@@ -171,7 +171,12 @@ TEST(Multispark, UnderdwelledSparkIsHeldBack) {
 		IgnitionContext ctx;
 		ctx.outputsMask = 1;
 		ctx.eventIndex = 0;
-		ctx.sparksRemaining = 2;
+		auto& event = engine->ignitionEvents.elements[0];
+		event.sparksRemaining = 2;
+		event.intendedDwell = isExtraSpark ? 1 : 3;
+		event.primary.state = SparkPulse::State::Pending;
+		event.primary.mask = 1;
+		event.primary.deadline = getTimeNowNt() + MS2NT(5);
 		ctx.isExtraSpark = isExtraSpark;
 
 		turnSparkPinHigh(ctx);

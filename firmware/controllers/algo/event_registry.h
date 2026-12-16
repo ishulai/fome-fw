@@ -30,16 +30,32 @@ struct AngleBasedEvent {
 
 #define MAX_OUTPUTS_FOR_IGNITION 2
 
+// A slot can have one primary and one delayed trailing pulse in flight.
+// The charge record is free at callback entry. Reuse it for a hard release
+// before setting any pin HIGH, independent of the angle-based release.
+struct SparkPulse {
+	enum class State : uint8_t { Idle, Pending, EarlyRelease, Charging };
+	State state = State::Idle;
+	uint16_t generation = 0;
+	uint16_t mask = 0;
+	efitick_t deadline;
+	scheduling_s charge;
+};
+
 class IgnitionEvent {
 public:
 	uint16_t calculateIgnitionOutputMask() const;
 
 	angle_t calculateSparkAngle() const;
 
-	scheduling_s dwellStartTimer;
+	SparkPulse primary;
 	AngleBasedEvent sparkEvent;
+	bool finishingOldPlan = false;
 
-	scheduling_s trailingSparkCharge;
+	SparkPulse trailing;
+	efidur_t trailingDelay;
+	float intendedDwell = 0;
+	uint8_t sparksRemaining = 0;
 	scheduling_s trailingSparkFire;
 
 	floatms_t sparkDwell = 0;
@@ -68,7 +84,14 @@ public:
 	 * ignition events, per cylinder
 	 */
 	IgnitionEvent elements[MAX_CYLINDER_COUNT];
+	uint16_t chargedMask = 0;
+	uint16_t trailingMask = 0;
 	bool isReady = false;
+
+	// Discard obsolete angle plans while finishing coils already charging.
+	void discardPhase();
+	// Forced shutdown or removal of a physical output.
+	void invalidate(uint16_t primary = UINT16_MAX, uint16_t trailing = UINT16_MAX);
 };
 
 IgnitionEventList* getIgnitionEvents();

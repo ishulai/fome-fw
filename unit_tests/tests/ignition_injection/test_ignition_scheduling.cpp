@@ -7,10 +7,9 @@
 
 #include "pch.h"
 #include "spark_logic.h"
+#include "harness/output_recorder.h"
 
 using ::testing::_;
-using ::testing::InSequence;
-using ::testing::StrictMock;
 
 TEST(ignition, twoCoils) {
 	EngineTestHelper eth(engine_type_e::FRANKENSO_BMW_M73_F);
@@ -79,8 +78,13 @@ TEST(ignition, trailingSpark) {
 	EXPECT_EQ(enginePins.coils[0].getLogicValue(), true);
 	EXPECT_EQ(enginePins.trailingCoils[0].getLogicValue(), false);
 
-	// Should be a TDC callback + spark firing
-	EXPECT_EQ(engine->scheduler.size(), 2);
+	// The TDC callback and normal spark now coexist with the independent cutoff.
+	ASSERT_EQ(engine->scheduler.size(), 3);
+	auto& main = engine->ignitionEvents.elements[0];
+	ASSERT_TRUE(main.primary.charge.action);
+	ASSERT_TRUE(main.sparkEvent.scheduling.action);
+	EXPECT_TRUE(bit_cast<IgnitionContext>(main.primary.charge.action.getArgument()).isOverdwellProtect);
+	EXPECT_FALSE(bit_cast<IgnitionContext>(main.sparkEvent.scheduling.action.getArgument()).isOverdwellProtect);
 
 	// execute all actions
 	eth.executeActions();
@@ -146,7 +150,7 @@ TEST(ignition, CylinderTimingTrim) {
 }
 
 TEST(ignition, oddCylinderWastedSpark) {
-	StrictMock<MockExecutor> mockExec;
+	testing::StrictMock<MockExecutor> mockExec;
 
 	EngineTestHelper eth(engine_type_e::TEST_ENGINE);
 	engine->scheduler.setMockExecutor(&mockExec);
@@ -154,30 +158,33 @@ TEST(ignition, oddCylinderWastedSpark) {
 	engineConfiguration->firingOrder = FO_1;
 	engineConfiguration->ignitionMode = IM_WASTED_SPARK;
 
-	efitick_t nowNt1 = 1000000;
-	efitick_t nowNt2 = 2222222;
+	efitick_t nowNt1 = getTimeNowNt() + 1000000;
+	efitick_t nowNt2 = nowNt1 + US2NT(36000);
 
 	engine->rpmCalculator.oneDegreeUs = 100;
 
 	{
-		InSequence is;
+		testing::InSequence is;
 
 		// Should schedule one dwell+fire pair:
 		// Dwell 5 deg from now
 		float nt1deg = USF2NT(engine->rpmCalculator.oneDegreeUs);
 		efitick_t startTime = nowNt1 + nt1deg * 5;
-		EXPECT_CALL(mockExec, schedule(testing::NotNull(), _, startTime, _));
+		EXPECT_CALL(mockExec, schedule(testing::NotNull(), _, startTime, _)).WillOnce(testing::Return(true));
 		// Spark 15 deg from now
 		efitick_t endTime = startTime + nt1deg * 10;
-		EXPECT_CALL(mockExec, schedule(testing::NotNull(), _, endTime, _));
+		EXPECT_CALL(mockExec, schedule(testing::NotNull(), _, endTime, _)).WillOnce(testing::Return(true));
+
+		// The mock never dispatches. Explicitly retire its two timers before slot reuse.
+		EXPECT_CALL(mockExec, cancel(_)).Times(2);
 
 		// Should schedule second dwell+fire pair, the out of phase copy
 		// Dwell 5 deg from now
 		startTime = nowNt2 + nt1deg * 5;
-		EXPECT_CALL(mockExec, schedule(testing::NotNull(), _, startTime, _));
+		EXPECT_CALL(mockExec, schedule(testing::NotNull(), _, startTime, _)).WillOnce(testing::Return(true));
 		// Spark 15 deg from now
 		endTime = startTime + nt1deg * 10;
-		EXPECT_CALL(mockExec, schedule(testing::NotNull(), _, endTime, _));
+		EXPECT_CALL(mockExec, schedule(testing::NotNull(), _, endTime, _)).WillOnce(testing::Return(true));
 	}
 
 	engine->ignitionState.sparkDwell = 1;
@@ -189,10 +196,41 @@ TEST(ignition, oddCylinderWastedSpark) {
 	engineConfiguration->minimumIgnitionTiming = -25;
 
 	// expect to schedule the on-phase dwell and spark (not the wasted spark copy)
-	onTriggerEventSparkLogic({nowNt1, 10, 30, 10, 30});
+	onTriggerEventSparkLogic({nowNt1, {10}, {30}, {10}, {30}});
+
+	engine->ignitionEvents.invalidate();
 
 	// expect to schedule second events, the out-of-phase dwell and spark (the wasted spark copy)
-	onTriggerEventSparkLogic({nowNt2, 360 + 10, 360 + 30, 360 + 10, 360 + 30});
+	onTriggerEventSparkLogic({nowNt2, {370}, {390}, {370}, {390}});
+	engine->scheduler.setMockExecutor(nullptr);
+}
+
+TEST(ignition, oddCylinderWastedSparkEdges) {
+	EngineTestHelper eth(engine_type_e::TEST_ENGINE);
+	setCylinderCount(1);
+	engineConfiguration->ignitionMode = IM_WASTED_SPARK;
+	engine->rpmCalculator.oneDegreeUs = 100;
+	engine->ignitionState.sparkDwell = 1;
+
+	// dwell should start at 15 degrees ATDC and firing at 25 deg ATDC
+	engine->ignitionState.dwellAngle = 10;
+	engine->cylinders[0].setIgnitionTimingBtdc(-25);
+	engine->engineState.useOddFireWastedSpark = true;
+	engineConfiguration->minimumIgnitionTiming = -25;
+
+	// Actually dispatch the first pair before reusing its slot 360 degrees later.
+	OutputRecorder recorder;
+	for (float phase : {10.f, 370.f}) {
+		auto start = getTimeNowUs();
+		onTriggerEventSparkLogic({getTimeNowNt(), {phase}, {phase + 20}, {phase}, {phase + 20}});
+		eth.moveTimeForwardAndInvokeEventsUs(36000);
+		auto pulses = recorder.pulses(OutputKind::Coil, 0);
+		ASSERT_EQ(1u, pulses.size());
+		EXPECT_EQ(start + 500, pulses.front().startUs);
+		EXPECT_EQ(start + 1500, pulses.front().endUs);
+		EXPECT_FALSE(pulses.front().stillActive);
+		recorder.clear();
+	}
 }
 
 TEST(ignition, coilDutyCycleIssue977) {
@@ -244,4 +282,497 @@ TEST(ignition, crankingAdvanceAutoTaper) {
 	EXPECT_NEAR(10, ign.getAdvance(20, 100, true), EPS4D);
 	EXPECT_NEAR(10, ign.getAdvance(200, 100, true), EPS4D);
 	EXPECT_NEAR(15, ign.getAdvance(300, 100, true), EPS4D);
+}
+
+namespace {
+EnginePhaseInfo sparkTooth(float start, float end) {
+	return {getTimeNowNt(), getTriggerCentral()->toTrgPhase({start}), getTriggerCentral()->toTrgPhase({end}),
+			{start}, {end}};
+}
+
+void prepareSix(float rpm, float advance, float dwell = 6) {
+	setCylinderCount(6);
+	for (int pin : {1, 4}) {
+		enginePins.coils[pin].setLow();
+		enginePins.trailingCoils[pin].setLow();
+	}
+	engineConfiguration->ignitionMode = IM_WASTED_SPARK;
+	engineConfiguration->isIgnitionEnabled = true;
+	engineConfiguration->isInjectionEnabled = false;
+	engineConfiguration->maximumIgnitionTiming = 50;
+	prepareOutputSignals();
+	for (auto& cylinder : engine->cylinders) {
+		cylinder.setIgnitionTimingBtdc(advance);
+	}
+	engine->ignitionState.sparkDwell = dwell;
+	engine->ignitionState.dwellAngle = 0.006f * rpm * dwell;
+	initializeIgnitionActions();
+}
+
+void runTransition(float prepRpm, float rpm, float advance = 18.66f) {
+	EngineTestHelper eth(engine_type_e::TEST_ENGINE);
+	setTimeNowUs(500000);
+	prepareSix(prepRpm, 10 + (prepRpm - 200) * 0.00465f);
+	auto& event = engine->ignitionEvents.elements[4];
+	ASSERT_EQ(0x12, event.calculateIgnitionOutputMask());
+	ASSERT_GE(event.dwellAngle, 456);
+	ASSERT_LT(event.dwellAngle, 462);
+	// Prior slot age is illustrative. Only actual pin writes determine success.
+	event.actualDwellTimer.reset(getTimeNowNt() - US2NT(322945));
+	engine->rpmCalculator.oneDegreeUs = 1e6f / (6 * rpm);
+	engine->ignitionState.sparkDwell = 3;
+	engine->ignitionState.dwellAngle = 0.018f * rpm;
+	engine->cylinders[1].setIgnitionTimingBtdc(advance);
+	OutputRecorder recorder;
+	onTriggerEventSparkLogic(sparkTooth(456, 462));
+	eth.moveTimeForwardAndInvokeEventsUs(20000);
+	// Here 80% of the 6 ms plan exceeds the 1.5 x 3 ms hard limit.
+	EXPECT_EQ(4u, recorder.writes().size());
+	EXPECT_EQ(0u, recorder.redundantOffCount(OutputKind::Coil));
+	for (int pin : {1, 4}) {
+		auto pulses = recorder.pulses(OutputKind::Coil, pin);
+		ASSERT_EQ(1u, pulses.size());
+		EXPECT_FALSE(pulses.front().stillActive);
+		EXPECT_FALSE(enginePins.coils[pin].getLogicValue());
+		EXPECT_LE(pulses.front().durationMs(), 4.501f);
+		EXPECT_GE(pulses.front().durationMs(), 4.499f);
+	}
+	EXPECT_EQ(0, engine->scheduler.size());
+	EXPECT_EQ(0, engine->module<TriggerScheduler>()->getQueueSizeForUnitTest());
+}
+} // namespace
+
+TEST(IgnitionOrder, Reversed) {
+	runTransition(234, 430);
+}
+
+TEST(IgnitionOrder, Control) {
+	runTransition(237, 430);
+}
+
+TEST(IgnitionOrder, ReversalBoundary) {
+	for (int rpm : {430, 444}) {
+		for (int preparation = 230; preparation <= 242; preparation++) {
+			SCOPED_TRACE(::testing::Message() << "prep " << preparation << " schedule " << rpm);
+			runTransition(preparation, rpm);
+		}
+	}
+}
+
+namespace {
+// At 500 RPM, prepare charge at 461 and release at 470. A 300 us/degree
+// scheduling clock puts HIGH exactly 1500 us after the 456 degree tooth.
+void preparePair() {
+	setTimeNowUs(100000);
+	prepareSix(500, 10, 3);
+	engine->rpmCalculator.oneDegreeUs = 300;
+}
+
+void checkPair(OutputRecorder& recorder, int start, int duration) {
+	for (int pin : {1, 4}) {
+		auto pulses = recorder.pulses(OutputKind::Coil, pin);
+		ASSERT_EQ(1u, pulses.size());
+		EXPECT_FALSE(pulses[0].stillActive);
+		EXPECT_EQ(start, pulses[0].startUs);
+		EXPECT_NEAR(duration, pulses[0].endUs - pulses[0].startUs, 1);
+		EXPECT_FALSE(enginePins.coils[pin].getLogicValue());
+	}
+	EXPECT_EQ(0u, recorder.redundantOffCount(OutputKind::Coil));
+	EXPECT_EQ(0, engine->scheduler.size());
+	EXPECT_EQ(0, engine->module<TriggerScheduler>()->getQueueSizeForUnitTest());
+}
+
+void noOp(void*) {}
+} // namespace
+
+TEST(IgnitionOrder, EqualAndQuantizedDeadlines) {
+	for (bool otherHead : {false, true}) {
+		for (int step = -10; step <= 10; step++) {
+			SCOPED_TRACE(::testing::Message() << "head " << otherHead << " step " << step);
+			EngineTestHelper eth(engine_type_e::TEST_ENGINE);
+			preparePair();
+			// The queue treats ties at the head differently from ties behind it.
+			scheduling_s other;
+			if (otherHead) {
+				engine->scheduler.schedule("earlier", &other, getTimeNowNt() + US2NT(100), {noOp, nullptr});
+			}
+			engine->cylinders[1].setIgnitionTimingBtdc(19 + step * 0.0005f);
+			OutputRecorder recorder;
+			onTriggerEventSparkLogic(sparkTooth(456, 462));
+			eth.moveTimeForwardAndInvokeEventsUs(20000);
+			for (int pin : {1, 4}) {
+				auto pulses = recorder.pulses(OutputKind::Coil, pin);
+				ASSERT_EQ(1u, pulses.size());
+				EXPECT_FALSE(pulses[0].stillActive);
+				EXPECT_EQ(101500, pulses[0].startUs);
+				EXPECT_NEAR(2405, pulses[0].endUs - pulses[0].startUs, 6);
+			}
+			EXPECT_EQ(0u, recorder.redundantOffCount(OutputKind::Coil));
+			EXPECT_EQ(0, engine->scheduler.size());
+		}
+	}
+}
+
+TEST(IgnitionOrder, QueuedReleaseCannotExtendLimit) {
+	// Normal tooth, missing tooth, rapid deceleration, late tooth and
+	// accelerated arrival before the previously scheduled charge.
+	for (int edge : {3600, -1, 5400, 7000, 500}) {
+		SCOPED_TRACE(edge);
+		EngineTestHelper eth(engine_type_e::TEST_ENGINE);
+		preparePair();
+		OutputRecorder recorder;
+		auto before = engine->outputChannels.overdwellSparkCounter;
+		onTriggerEventSparkLogic(sparkTooth(456, 462));
+		auto& scheduler = engine->module<TriggerScheduler>();
+		ASSERT_EQ(1, scheduler->getQueueSizeForUnitTest());
+		if (edge >= 0) {
+			eth.moveTimeForwardAndInvokeEventsUs(edge);
+			engine->rpmCalculator.oneDegreeUs = edge == 5400 ? 1000 : 300;
+			scheduler->onEnginePhase(500, sparkTooth(468, 474));
+		}
+		eth.moveTimeForwardAndInvokeEventsUs(20000);
+		if (edge == 500) {
+			for (auto& pulse : recorder.pulses(OutputKind::Coil)) {
+				EXPECT_NEAR(2405, pulse.endUs - pulse.startUs, 6);
+			}
+			ASSERT_EQ(2u, recorder.pulses(OutputKind::Coil).size());
+			EXPECT_EQ(0, engine->scheduler.size());
+		} else {
+			checkPair(recorder, 101500, edge == 3600 ? 2700 : 4500);
+		}
+		EXPECT_EQ(before + (edge == -1 || edge >= 5400), engine->outputChannels.overdwellSparkCounter);
+	}
+}
+
+TEST(IgnitionOrder, CancelNormalReleaseAndLoseTeeth) {
+	EngineTestHelper eth(engine_type_e::TEST_ENGINE);
+	preparePair();
+	OutputRecorder recorder;
+	onTriggerEventSparkLogic(sparkTooth(456, 474));
+	eth.moveTimeForwardAndInvokeEventsUs(1600);
+	ASSERT_TRUE(enginePins.coils[1].getLogicValue());
+	engine->scheduler.cancel(&engine->ignitionEvents.elements[4].sparkEvent.scheduling);
+	eth.moveTimeForwardAndInvokeEventsUs(20000);
+	checkPair(recorder, 101500, 4500);
+}
+
+TEST(IgnitionOrder, LossRecoveryAndStaleActions) {
+	for (int lostAt : {500, 2300}) {
+		EngineTestHelper eth(engine_type_e::TEST_ENGINE);
+		preparePair();
+		OutputRecorder recorder;
+		onTriggerEventSparkLogic(sparkTooth(456, 474));
+		auto& event = engine->ignitionEvents.elements[4];
+		auto high = event.primary.charge.action;
+		auto low = event.sparkEvent.scheduling.action;
+		ASSERT_TRUE(high && low);
+		eth.moveTimeForwardAndInvokeEventsUs(lostAt);
+		auto pending = event.primary.charge.action;
+		if (lostAt == 500) {
+			engine->triggerCentral.triggerState.onTriggerError();
+			EXPECT_TRUE(recorder.writes().empty());
+		} else {
+			engine->OnTriggerSynchronizationLost();
+			checkPair(recorder, 101500, 800);
+		}
+		EXPECT_EQ(0, engine->scheduler.size());
+		EXPECT_FALSE(engine->ignitionEvents.isReady);
+		recorder.clear();
+		engine->rpmCalculator.oneDegreeUs = 300;
+		onTriggerEventSparkLogic(sparkTooth(456, 474));
+		high.execute();
+		low.execute();
+		EXPECT_TRUE(recorder.writes().empty());
+		eth.moveTimeForwardAndInvokeEventsUs(1700);
+		pending.execute();
+		low.execute();
+		ASSERT_TRUE(enginePins.coils[1].getLogicValue());
+		eth.moveTimeForwardAndInvokeEventsUs(10000);
+		checkPair(recorder, 101500 + lostAt, 2700);
+	}
+}
+
+TEST(IgnitionOrder, CutBeforeAndDuringCharge) {
+	for (int cutAt : {-1, 400, 2000}) {
+		EngineTestHelper eth(engine_type_e::TEST_ENGINE);
+		preparePair();
+		OutputRecorder recorder;
+		if (cutAt < 0) {
+			getLimpManager()->fatalError();
+		}
+		onTriggerEventSparkLogic(sparkTooth(456, 474));
+		if (cutAt >= 0) {
+			eth.moveTimeForwardAndInvokeEventsUs(cutAt);
+			getLimpManager()->fatalError();
+		}
+		eth.moveTimeForwardAndInvokeEventsUs(20000);
+		if (cutAt < 1500) {
+			EXPECT_TRUE(recorder.writes().empty());
+			EXPECT_EQ(0, engine->scheduler.size());
+		} else {
+			checkPair(recorder, 101500, 2700);
+		}
+	}
+}
+
+TEST(IgnitionOrder, CompanionCannotStealPair) {
+	EngineTestHelper eth(engine_type_e::TEST_ENGINE);
+	preparePair();
+	OutputRecorder recorder;
+	onTriggerEventSparkLogic(sparkTooth(456, 462));
+	eth.moveTimeForwardAndInvokeEventsUs(2000);
+	ASSERT_TRUE(enginePins.coils[1].getLogicValue());
+	// Slot 1 aliases slot 4. Compress the intervening rotation to force overlap.
+	onTriggerEventSparkLogic(sparkTooth(96, 114));
+	eth.moveTimeForwardAndInvokeEventsUs(20000);
+	checkPair(recorder, 101500, 4500);
+	EXPECT_EQ(4u, recorder.writes().size());
+	recorder.clear();
+	onTriggerEventSparkLogic(sparkTooth(96, 114));
+	eth.moveTimeForwardAndInvokeEventsUs(10000);
+	checkPair(recorder, 123500, 2700);
+}
+
+TEST(IgnitionOrder, TrailingBoundWithoutFutureTrigger) {
+	EngineTestHelper eth(engine_type_e::TEST_ENGINE);
+	preparePair();
+	engineConfiguration->enableTrailingSparks = true;
+	engine->engineState.trailingSparkAngle = 2;
+	OutputRecorder recorder;
+	onTriggerEventSparkLogic(sparkTooth(456, 462));
+	eth.moveTimeForwardAndInvokeEventsUs(2300);
+	ASSERT_TRUE(enginePins.trailingCoils[1].getLogicValue());
+	engine->rpmCalculator.oneDegreeUs = 2000;
+	eth.moveTimeForwardAndInvokeEventsUs(20000);
+	checkPair(recorder, 101500, 4500);
+	auto pulses = recorder.pulses(OutputKind::TrailingCoil, 1);
+	ASSERT_EQ(1u, pulses.size());
+	EXPECT_FALSE(pulses[0].stillActive);
+	EXPECT_EQ(102100, pulses[0].startUs);
+	EXPECT_EQ(106600, pulses[0].endUs);
+}
+
+TEST(IgnitionOrder, FailedCutoffCannotCharge) {
+	EngineTestHelper eth(engine_type_e::TEST_ENGINE);
+	preparePair();
+	OutputRecorder recorder;
+	onTriggerEventSparkLogic(sparkTooth(456, 474));
+	// The real event queue dispatched HIGH. Refuse just its attempt to arm protection.
+	testing::NiceMock<MockExecutor> rejected;
+	EXPECT_CALL(rejected, schedule(testing::StrEq("overdwell"), _, _, _)).WillOnce(Return(false));
+	engine->scheduler.setMockExecutor(&rejected);
+	eth.moveTimeForwardAndInvokeEventsUs(1600);
+	engine->scheduler.setMockExecutor(nullptr);
+	eth.moveTimeForwardAndInvokeEventsUs(10000);
+	EXPECT_TRUE(recorder.writes().empty());
+	EXPECT_EQ(0, engine->scheduler.size());
+}
+
+TEST(IgnitionOrder, CancelPendingChargeThenReuse) {
+	EngineTestHelper eth(engine_type_e::TEST_ENGINE);
+	preparePair();
+	OutputRecorder recorder;
+	onTriggerEventSparkLogic(sparkTooth(456, 462));
+	auto& event = engine->ignitionEvents.elements[4];
+	auto staleHigh = event.primary.charge.action;
+	engine->scheduler.cancel(&event.primary.charge);
+	eth.moveTimeForwardAndInvokeEventsUs(20000);
+	EXPECT_TRUE(recorder.writes().empty());
+	onTriggerEventSparkLogic(sparkTooth(456, 474));
+	staleHigh.execute();
+	EXPECT_TRUE(recorder.writes().empty());
+	eth.moveTimeForwardAndInvokeEventsUs(20000);
+	checkPair(recorder, 121500, 2700);
+}
+
+TEST(IgnitionOrder, ExpiredChargeIsDropped) {
+	EngineTestHelper eth(engine_type_e::TEST_ENGINE);
+	preparePair();
+	OutputRecorder recorder;
+	onTriggerEventSparkLogic(sparkTooth(456, 474));
+	eth.moveTimeForwardUs(8000);
+	eth.executeActions();
+	EXPECT_TRUE(recorder.writes().empty());
+	EXPECT_EQ(0, engine->scheduler.size());
+}
+
+TEST(IgnitionOrder, EarlyTargetOnPreviousTooth) {
+	EngineTestHelper eth(engine_type_e::TEST_ENGINE);
+	preparePair();
+	engine->cylinders[1].setIgnitionTimingBtdc(25);
+	OutputRecorder recorder;
+	onTriggerEventSparkLogic(sparkTooth(456, 462));
+	eth.moveTimeForwardAndInvokeEventsUs(20000);
+	checkPair(recorder, 101500, 4500);
+}
+
+TEST(IgnitionOrder, DecoderFaultPreservesRelease) {
+	// Same-tooth timer, queued angle and angle already converted by a subsequent tooth.
+	for (int kind : {0, 1, 2}) {
+		EngineTestHelper eth(engine_type_e::TEST_ENGINE);
+		preparePair();
+		engine->engineState.multispark.count = 2;
+		OutputRecorder recorder;
+		onTriggerEventSparkLogic(sparkTooth(456, kind ? 462 : 474));
+		eth.moveTimeForwardAndInvokeEventsUs(1800);
+		if (kind == 2) {
+			// A faster last tooth puts the release at 104000, before the old projection.
+			eth.moveTimeForwardAndInvokeEventsUs(1800);
+			engine->rpmCalculator.oneDegreeUs = 200;
+			engine->module<TriggerScheduler>()->onEnginePhase(833, sparkTooth(468, 474));
+		}
+		ASSERT_TRUE(enginePins.coils[1].getLogicValue());
+		engine->triggerCentral.triggerState.onTriggerError();
+		engine->triggerCentral.triggerState.onTriggerError();
+		ASSERT_TRUE(enginePins.coils[1].getLogicValue());
+		ASSERT_EQ(0, engine->module<TriggerScheduler>()->getQueueSizeForUnitTest());
+
+		// A different phase on recovery must not fire the old angle or steal its timer.
+		engine->rpmCalculator.oneDegreeUs = 100;
+		initializeIgnitionActions();
+		engine->module<TriggerScheduler>()->onEnginePhase(1667, sparkTooth(470, 476));
+		eth.moveTimeForwardAndInvokeEventsUs(20000);
+		checkPair(recorder, 101500, kind == 2 ? 2500 : 2700);
+	}
+}
+
+TEST(IgnitionOrder, DecoderFaultWithoutFurtherTeeth) {
+	for (int advance : {0, 10, 16}) {
+		EngineTestHelper eth(engine_type_e::TEST_ENGINE);
+		preparePair();
+		engine->cylinders[1].setIgnitionTimingBtdc(advance);
+		OutputRecorder recorder;
+		onTriggerEventSparkLogic(sparkTooth(456, 462));
+		eth.moveTimeForwardAndInvokeEventsUs(2600);
+		engine->triggerCentral.triggerState.onTriggerError();
+		eth.moveTimeForwardAndInvokeEventsUs(20000);
+		// Beyond budget, valid projection, or already missed with no usable tooth.
+		checkPair(recorder, 101500, advance == 10 ? 2700 : 4500);
+	}
+}
+
+TEST(IgnitionOrder, DecoderFaultDuringMinimumDwellRetry) {
+	EngineTestHelper eth(engine_type_e::TEST_ENGINE);
+	preparePair();
+	engine->cylinders[1].setIgnitionTimingBtdc(16);
+	OutputRecorder recorder;
+	onTriggerEventSparkLogic(sparkTooth(456, 474));
+	eth.moveTimeForwardAndInvokeEventsUs(2600);
+	engine->triggerCentral.triggerState.onTriggerError();
+	eth.moveTimeForwardAndInvokeEventsUs(20000);
+	checkPair(recorder, 101500, 2400);
+}
+
+TEST(IgnitionOrder, DecoderFaultDuringTrailing) {
+	for (int fault : {1800, 2300}) {
+		EngineTestHelper eth(engine_type_e::TEST_ENGINE);
+		preparePair();
+		engineConfiguration->enableTrailingSparks = true;
+		engine->engineState.trailingSparkAngle = 2;
+		OutputRecorder recorder;
+		onTriggerEventSparkLogic(sparkTooth(456, 462));
+		eth.moveTimeForwardAndInvokeEventsUs(fault);
+		engine->triggerCentral.triggerState.onTriggerError();
+		eth.moveTimeForwardAndInvokeEventsUs(20000);
+		checkPair(recorder, 101500, 2700);
+		auto trailing = recorder.pulses(OutputKind::TrailingCoil, 1);
+		if (fault < 2100) {
+			EXPECT_TRUE(trailing.empty());
+		} else {
+			ASSERT_EQ(1u, trailing.size());
+			EXPECT_EQ(102100, trailing[0].startUs);
+			EXPECT_EQ(104800, trailing[0].endUs);
+		}
+	}
+}
+
+TEST(IgnitionOrder, WatchdogLayoutAndPinRemoval) {
+	for (int path : {0, 1, 2}) {
+		EngineTestHelper eth(engine_type_e::TEST_ENGINE);
+		preparePair();
+		if (path == 2) {
+			enginePins.coils[1].initPin("test ignition", Gpio::A6);
+			engineConfiguration->ignitionPins[1] = Gpio::Unassigned;
+			ASSERT_TRUE(enginePins.coils[1].isInitialized());
+		}
+		OutputRecorder recorder;
+		onTriggerEventSparkLogic(sparkTooth(456, 462));
+		eth.moveTimeForwardAndInvokeEventsUs(2300);
+		ASSERT_TRUE(enginePins.coils[1].getLogicValue());
+		if (path == 0) {
+			engine->triggerCentral.isSpinningJustForWatchdog = true;
+			engine->efiWatchdog();
+		} else if (path == 1) {
+			prepareOutputSignals();
+		} else {
+			enginePins.unregisterPins();
+			EXPECT_FALSE(enginePins.coils[1].isInitialized());
+		}
+		eth.moveTimeForwardAndInvokeEventsUs(20000);
+		checkPair(recorder, 101500, path == 1 ? 2700 : 800);
+	}
+}
+
+TEST(IgnitionOrder, TrailingIsOneDelayedCopyOfMain) {
+	EngineTestHelper eth(engine_type_e::TEST_ENGINE);
+	preparePair();
+	engineConfiguration->enableTrailingSparks = true;
+	engine->engineState.trailingSparkAngle = 2;
+	auto& extra = engine->engineState.multispark;
+	extra.delay = efidur_t{(uint32_t)USF2NT(500)};
+	extra.dwell = efidur_t{(uint32_t)USF2NT(1000)};
+	extra.dwellMs = 1;
+	extra.count = 2;
+	OutputRecorder recorder;
+	onTriggerEventSparkLogic(sparkTooth(456, 474));
+	eth.moveTimeForwardAndInvokeEventsUs(2300);
+	engine->rpmCalculator.oneDegreeUs = 100;
+	eth.moveTimeForwardAndInvokeEventsUs(10000);
+
+	auto main = recorder.pulses(OutputKind::Coil, 1);
+	auto trailing = recorder.pulses(OutputKind::TrailingCoil, 1);
+	ASSERT_EQ(3u, main.size());
+	ASSERT_EQ(1u, trailing.size());
+	EXPECT_EQ(101500, main[0].startUs);
+	EXPECT_EQ(104200, main[0].endUs);
+	EXPECT_EQ(main[0].startUs + 600, trailing[0].startUs);
+	EXPECT_EQ(main[0].endUs + 600, trailing[0].endUs);
+	EXPECT_EQ(105700, main[1].endUs);
+	EXPECT_EQ(107200, main[2].endUs);
+	EXPECT_EQ(0, engine->scheduler.size());
+}
+
+TEST(IgnitionOrder, RetardAtAndBeyondDwellBudget) {
+	// At 1000 RPM the spare 1.5 ms buys 9 degrees. Measure where the
+	// requested angle ceases to be achievable with this charge start.
+	for (int retard = 0; retard <= 15; retard++) {
+		EngineTestHelper eth(engine_type_e::TEST_ENGINE);
+		setTimeNowUs(100000);
+		prepareSix(1000, 25, 3);
+		engine->rpmCalculator.oneDegreeUs = 1e6f / 6000;
+		engine->cylinders[1].setIgnitionTimingBtdc(25 - retard);
+		OutputRecorder recorder;
+		onTriggerEventSparkLogic(sparkTooth(432, 438));
+		for (int phase = 438; phase <= 492; phase += 6) {
+			eth.moveTimeForwardAndInvokeEventsUs(1000);
+			engine->module<TriggerScheduler>()->onEnginePhase(1000, sparkTooth(phase, phase + 6));
+		}
+		checkPair(recorder, 100833, 3000 + std::min(retard, 9) * 1000 / 6);
+	}
+}
+
+TEST(IgnitionOrder, DecoderFaultUsesLastAcceptedTooth) {
+	EngineTestHelper eth(engine_type_e::TEST_ENGINE);
+	preparePair();
+	OutputRecorder recorder;
+	onTriggerEventSparkLogic(sparkTooth(456, 462));
+	eth.moveTimeForwardAndInvokeEventsUs(2100);
+	// 6 degrees in 2100 us, with another 8 to the target.
+	engine->rpmCalculator.oneDegreeUs = 350;
+	engine->module<TriggerScheduler>()->onEnginePhase(476, sparkTooth(462, 468));
+	eth.moveTimeForwardAndInvokeEventsUs(300);
+	engine->rpmCalculator.oneDegreeUs = 25; // Bad edge, never accepted by the scheduler.
+	engine->triggerCentral.triggerState.onTriggerError();
+	eth.moveTimeForwardAndInvokeEventsUs(20000);
+	checkPair(recorder, 101500, 3400);
 }

@@ -268,13 +268,20 @@ void EnginePins::reset() {
 }
 
 void EnginePins::stopIgnitionPins() {
+	// Discharge through the old mapping before releasing a pin. Never force
+	// unrelated coils to fire on an ordinary configuration update.
+	auto release = [](OutputPin& output, brain_pin_e pin, uint16_t primary, uint16_t trailing) {
+		chibios_rt::CriticalSectionLocker csl;
+		if (output.isInitialized() && !output.isConfiguredAs(pin, engineConfiguration->ignitionPinMode)) {
+#if EFI_ENGINE_CONTROL
+			engine->ignitionEvents.invalidate(primary, trailing);
+#endif
+			output.deInit();
+		}
+	};
 	for (int i = 0; i < MAX_CYLINDER_COUNT; i++) {
-		releaseUnlessConfiguredAs(
-				enginePins.coils[i], engineConfiguration->ignitionPins[i], engineConfiguration->ignitionPinMode);
-		releaseUnlessConfiguredAs(
-				enginePins.trailingCoils[i],
-				engineConfiguration->trailingCoilPins[i],
-				engineConfiguration->ignitionPinMode);
+		release(coils[i], engineConfiguration->ignitionPins[i], 1u << i, 0);
+		release(trailingCoils[i], engineConfiguration->trailingCoilPins[i], 0, 1u << i);
 	}
 }
 

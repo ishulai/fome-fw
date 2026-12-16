@@ -147,7 +147,7 @@ void prepareOutputSignals() {
 	// are only rebuilt when not ready, and a higher cylinder count would otherwise use elements that
 	// were never set up.
 	engine->injectionEvents.invalidate();
-	engine->ignitionEvents.isReady = false;
+	engine->ignitionEvents.discardPhase();
 }
 
 // The settings the trigger shape is built from (TriggerCentral::updateWaveform()), plus the ones that change

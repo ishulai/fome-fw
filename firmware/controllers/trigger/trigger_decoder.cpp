@@ -257,7 +257,7 @@ void PrimaryTriggerDecoder::onTriggerError() {
 		// Each ignition and injection event keeps the mode it chose when it was last scheduled, and only
 		// chooses again after it next fires. Engine phase is no longer known, so make them all choose
 		// again now, otherwise each one fires once more in sequential mode on a phase that is now a guess.
-		engine->ignitionEvents.isReady = false;
+		engine->ignitionEvents.discardPhase();
 		engine->injectionEvents.invalidate();
 	}
 #pragma GCC diagnostic pop

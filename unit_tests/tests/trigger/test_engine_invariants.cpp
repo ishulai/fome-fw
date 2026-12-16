@@ -179,17 +179,6 @@ static const std::set<trigger_type_e> skippedTriggers = {
 		trigger_type_e::TT_RENIX_66_2_2_2,
 };
 
-// On these low tooth count patterns, accelerating makes a tooth arrive earlier than
-// predicted by more than the dwell time, the spark fires before its coil is charged, and the coil is
-// then left charging for a whole cycle.
-static const std::set<trigger_type_e> coilHangsWhenAccelerating = {
-		trigger_type_e::TT_DAIHATSU,
-		trigger_type_e::TT_VVT_MAZDA_SKYACTIV,
-		trigger_type_e::TT_3_1_CAM,
-		trigger_type_e::TT_MAZDA_MIATA_VVT_TEST,
-		trigger_type_e::TT_FORD_TFI_PIP,
-};
-
 TEST_P(EngineInvariantsAllTriggers, SteadyThenAccelerate) {
 	auto triggerType = (trigger_type_e)GetParam();
 
@@ -236,12 +225,9 @@ TEST_P(EngineInvariantsAllTriggers, SteadyThenAccelerate) {
 	EXPECT_TRUE(staysSynced(sim, accelerating));
 	EXPECT_TRUE(rpmNeverZero(sim, accelerating));
 
-	if (coilHangsWhenAccelerating.count(triggerType)) {
-		EXPECT_FALSE(noOverdwell(recorder, 10, accelerating))
-				<< "Coil hang no longer reproduces here: remove this trigger from coilHangsWhenAccelerating";
-	} else {
-		EXPECT_TRUE(noOverdwell(recorder, 10, accelerating));
-	}
+	// Include low-tooth-count wheels where the next tooth can arrive
+	// before the previously predicted charge time.
+	EXPECT_TRUE(noOverdwell(recorder, 10, accelerating));
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -305,13 +291,8 @@ TEST(EngineInvariants, InjectionAndSparkThroughAccelerationAndStall) {
 	}
 }
 
-// ---------------------------------------------------------------------------------------------
-// Known bugs
-// ---------------------------------------------------------------------------------------------
-
-// A tooth arriving earlier than predicted (accelerating) can make the spark fire before its coil was
-// charged, and the coil is then left charging for a whole cycle
-TEST(EngineInvariants, DISABLED_CoilNotLeftChargingWhenToothArrivesEarly) {
+// An early tooth must not leave an unmatched charge for a whole cycle.
+TEST(EngineInvariants, CoilNotLeftChargingWhenToothArrivesEarly) {
 	// Every alignment of dwell and spark relative to the teeth
 	for (int offset = 0; offset < 60; offset += 6) {
 		EngineTestHelper eth(engine_type_e::TEST_ENGINE);
@@ -334,6 +315,10 @@ TEST(EngineInvariants, DISABLED_CoilNotLeftChargingWhenToothArrivesEarly) {
 		EXPECT_TRUE(noOverdwell(recorder, 12, from)) << "globalTriggerAngleOffset " << offset;
 	}
 }
+
+// ---------------------------------------------------------------------------------------------
+// Known bugs
+// ---------------------------------------------------------------------------------------------
 
 // After a trigger error RPM reads zero, and the engine looks stopped, until instant RPM has a full
 // window of teeth again

@@ -135,125 +135,302 @@ static void prepareCylinderIgnitionSchedule(angle_t dwellAngleDuration, floatms_
 	engine->outputChannels.currentIgnitionMode = static_cast<uint8_t>(ignitionMode);
 }
 
-static void chargeTrailingSpark(IgnitionOutputPin* pin) {
-	pin->setHigh();
+using PulseState = SparkPulse::State;
+
+static void beginPulse(SparkPulse& pulse, IgnitionContext& ctx, efitick_t deadline) {
+	// A callback is valid only for this use of the slot. All records are
+	// retired synchronously before reuse, including before generation wrap.
+	ctx.generation = (pulse.generation + 1) & 0x3fff;
+	pulse.generation = ctx.generation;
+	pulse.mask = ctx.outputsMask;
+	pulse.deadline = deadline;
+	pulse.state = PulseState::Pending;
 }
 
-static void fireTrailingSpark(IgnitionOutputPin* pin) {
-	pin->setLow();
+static bool matches(const SparkPulse& pulse, IgnitionContext ctx) {
+	return pulse.state != PulseState::Idle && pulse.generation == ctx.generation && pulse.mask == ctx.outputsMask;
+}
+
+static void retirePulse(SparkPulse& pulse, scheduling_s& release, uint16_t& owners, IgnitionOutputPin* pins) {
+	if (pulse.state == PulseState::Charging) {
+		forEachSetBit(pulse.mask, [pins](size_t idx) { pins[idx].setLow(); });
+		owners &= ~pulse.mask;
+	}
+	pulse.state = PulseState::Idle;
+	engine->scheduler.cancel(&pulse.charge);
+	engine->scheduler.cancel(&release);
+}
+
+static void retirePrimary(IgnitionEvent& event) {
+	retirePulse(event.primary, event.sparkEvent.scheduling, engine->ignitionEvents.chargedMask, enginePins.coils);
+	engine->module<TriggerScheduler>()->unschedule(&event.sparkEvent);
+}
+
+static void retireTrailing(IgnitionEvent& event) {
+	retirePulse(event.trailing, event.trailingSparkFire, engine->ignitionEvents.trailingMask, enginePins.trailingCoils);
+}
+
+void IgnitionEventList::discardPhase() {
+	chibios_rt::CriticalSectionLocker csl;
+	isReady = false;
+	for (auto& event : elements) {
+		// No new edges from an old plan except to discharge an owned coil.
+		event.sparksRemaining = 0;
+		if (event.trailing.state != PulseState::Idle && event.trailing.state != PulseState::Charging) {
+			retireTrailing(event);
+		}
+
+		auto& pulse = event.primary;
+		if (pulse.state == PulseState::Idle) {
+			continue;
+		}
+		if (pulse.state != PulseState::Charging) {
+			retirePrimary(event);
+			continue;
+		}
+
+		event.finishingOldPlan = true;
+		// Keep an existing absolute release (including an underdwell retry).
+		// A queued angle must not be interpreted in a different phase after
+		// resync. Convert it using the pre-error tooth clock, never the bad
+		// edge or a new RPM estimate. The cutoff stays armed in either case.
+		auto& scheduler = engine->module<TriggerScheduler>();
+		if (scheduler->unschedule(&event.sparkEvent)) {
+			auto predicted = scheduler->predictRelease(event.sparkEvent, pulse.deadline);
+			if (predicted > getTimeNowNt() && predicted < pulse.deadline) {
+				engine->scheduler.schedule("finish spark", &event.sparkEvent.scheduling, predicted, event.sparkEvent.action);
+			}
+		}
+	}
+}
+
+void IgnitionEventList::invalidate(uint16_t primary, uint16_t trailing) {
+	chibios_rt::CriticalSectionLocker csl;
+	isReady = false;
+	for (auto& event : elements) {
+		if (event.primary.state != PulseState::Idle && (event.primary.mask & primary)) {
+			retirePrimary(event);
+		}
+		if (event.trailing.state != PulseState::Idle && (event.trailing.mask & trailing)) {
+			retireTrailing(event);
+		}
+	}
+}
+
+// The timer executor may dispatch synchronously, even inside schedule().
+// Never publish HIGH unless the independent release was accepted and is
+// still in the future. A companion cannot reset another pulse's dwell.
+static bool armCutoff(SparkPulse& pulse, IgnitionContext ctx, uint16_t& owners, void (*release)(IgnitionContext)) {
+	if (!engineConfiguration->isIgnitionEnabled || !getLimpManager()->allowIgnition() ||
+		(owners & pulse.mask) || getTimeNowNt() >= pulse.deadline) {
+		return false;
+	}
+
+	ctx.isOverdwellProtect = true;
+	if (!engine->scheduler.schedule("overdwell", &pulse.charge, pulse.deadline, {release, ctx}) ||
+		!matches(pulse, ctx) || getTimeNowNt() >= pulse.deadline || (owners & pulse.mask)) {
+		return false;
+	}
+
+	owners |= pulse.mask;
+	pulse.state = PulseState::Charging;
+	return true;
+}
+
+static void fireTrailingSpark(IgnitionContext ctx) {
+	chibios_rt::CriticalSectionLocker csl;
+	auto& event = engine->ignitionEvents.elements[ctx.eventIndex];
+	if (matches(event.trailing, ctx)) {
+		if (ctx.isOverdwellProtect && event.trailing.state == PulseState::Charging) {
+			engine->outputChannels.overdwellSparkCounter++;
+		}
+		retireTrailing(event);
+	}
+}
+
+static void chargeTrailingSpark(IgnitionContext ctx) {
+	chibios_rt::CriticalSectionLocker csl;
+	auto& event = engine->ignitionEvents.elements[ctx.eventIndex];
+	auto& pulse = event.trailing;
+	if (!matches(pulse, ctx) || pulse.state != PulseState::Pending) {
+		return;
+	}
+	if (!engineConfiguration->enableTrailingSparks ||
+		!armCutoff(pulse, ctx, engine->ignitionEvents.trailingMask, fireTrailingSpark)) {
+		if (matches(pulse, ctx)) {
+			retireTrailing(event);
+		}
+		return;
+	}
+	forEachSetBit(ctx.outputsMask, [](size_t idx) { enginePins.trailingCoils[idx].setHigh(); });
+}
+
+static void startTrailing(IgnitionEvent& event, IgnitionContext ctx, efitick_t now) {
+	// One delayed copy of the main pulse, even when multispark is enabled.
+	// Freeze the offset for both edges so RPM slew cannot reverse them.
+	event.trailingDelay = -1;
+	if (!engineConfiguration->enableTrailingSparks || event.trailing.state != PulseState::Idle) {
+		return;
+	}
+	auto start = getTimeAfterAngle(now, engine->engineState.trailingSparkAngle);
+	if (start < now) {
+		return;
+	}
+	event.trailingDelay = start - now;
+	ctx.outputsMask = 1u << event.cylinderNumber;
+	beginPulse(event.trailing, ctx, event.primary.deadline + event.trailingDelay);
+	if (!engine->scheduler.schedule("trailing", &event.trailing.charge, start, {chargeTrailingSpark, ctx})) {
+		retireTrailing(event);
+	}
+}
+
+static void finishTrailing(IgnitionEvent& event, IgnitionContext ctx, efitick_t now) {
+	if (event.trailingDelay < 0 || event.trailing.state == PulseState::Idle) {
+		return;
+	}
+	ctx.generation = event.trailing.generation;
+	ctx.outputsMask = event.trailing.mask;
+	ctx.isOverdwellProtect = false;
+	if (!engine->scheduler.schedule("trailing fire", &event.trailingSparkFire, now + event.trailingDelay,
+									{fireTrailingSpark, ctx})) {
+		retireTrailing(event);
+	}
+}
+
+static bool scheduleCharge(IgnitionEvent& event, IgnitionContext& ctx, efitick_t start, float dwellMs) {
+	if (!std::isfinite(dwellMs) || dwellMs <= 0 || MSF2NT(1.5f * dwellMs) >= static_cast<float>(UINT32_MAX)) {
+		return false;
+	}
+
+	// Use the live dwell for protection, even if the prepared dwell was
+	// longer. Neither tooth arrival nor minimum dwell may extend this time.
+	auto deadline = start + (uint32_t)MSF2NT(1.5f * dwellMs);
+	if (deadline <= getTimeNowNt()) {
+		return false;
+	}
+
+	beginPulse(event.primary, ctx, deadline);
+	if (!engine->scheduler.schedule("dwell", &event.primary.charge, start, {turnSparkPinHigh, ctx})) {
+		retirePrimary(event);
+		return false;
+	}
+	return matches(event.primary, ctx);
 }
 
 void fireSparkAndPrepareNextSchedule(IgnitionContext ctx) {
-	efitick_t nowNt = getTimeNowNt();
+	chibios_rt::CriticalSectionLocker csl;
 	auto& event = engine->ignitionEvents.elements[ctx.eventIndex];
-
-	float actualDwellMs = event.actualDwellTimer.getElapsedSeconds(nowNt) * 1e3;
-	// Compare against the dwell this spark was charged for: the main spark's from the dwell table,
-	// or the (usually much shorter) multispark dwell for an extra spark
-	float intendedDwellMs = ctx.isExtraSpark ? engine->engineState.multispark.dwellMs : event.sparkDwell;
-	float minDwell = 0.8f * intendedDwellMs;
-	if (!ctx.isOverdwellProtect && actualDwellMs < minDwell) {
-		float extraTimeUs = (minDwell - actualDwellMs) * 1e3;
-
-		if (extraTimeUs < 10) {
-			extraTimeUs = 10;
-		}
-
-		efitick_t delayedFireTime = nowNt + efidur_t{(uint32_t)USF2NT(extraTimeUs)};
-
-		// cancel multispark in case of underdwell
-		ctx.sparksRemaining = 0;
-
-		// re-schedule ourselves at a later time once enough dwell has elapsed
-		// This is fine to do because it will retard the effective ignition timing, but
-		// ensure the coil has enough energy to actually fire (we would rather retard timing than misfire)
-		engine->scheduler.schedule(
-				"firing", &event.sparkEvent.scheduling, delayedFireTime, {fireSparkAndPrepareNextSchedule, ctx});
+	auto& pulse = event.primary;
+	if (!matches(pulse, ctx)) {
 		return;
 	}
 
+	if (pulse.state != PulseState::Charging) {
+		if (ctx.isOverdwellProtect || !pulse.charge.action) {
+			retirePrimary(event);
+		} else {
+			// Recalculated advance, equal deadlines, or a tooth arriving
+			// early. Defer the request to HIGH. No previous timer is valid.
+			pulse.state = PulseState::EarlyRelease;
+		}
+		return;
+	}
+
+	efitick_t nowNt = getTimeNowNt();
+	float actualDwellMs = event.actualDwellTimer.getElapsedSeconds(nowNt) * 1e3;
+	float minDwell = 0.8f * event.intendedDwell;
+	if (!ctx.isOverdwellProtect && nowNt < pulse.deadline && actualDwellMs < minDwell) {
+		event.sparksRemaining = 0;
+		float extraTimeUs = std::max(10.0f, (minDwell - actualDwellMs) * 1e3f);
+		// If the minimum cannot be reached in time, let the cutoff win.
+		if (USF2NT(extraTimeUs) < static_cast<float>(UINT32_MAX)) {
+			efitick_t retry = nowNt + (uint32_t)USF2NT(extraTimeUs);
+			if (retry < pulse.deadline) {
+				engine->scheduler.schedule("firing", &event.sparkEvent.scheduling, retry,
+										   {fireSparkAndPrepareNextSchedule, ctx});
+			}
+		}
+		return;
+	}
+
+	retirePrimary(event);
+	if (ctx.isOverdwellProtect) {
+		engine->outputChannels.overdwellSparkCounter++;
+	}
 #if EFI_UNIT_TEST
 	if (engine->onIgnitionEvent) {
 		engine->onIgnitionEvent(ctx, false);
 	}
 #endif
-
-	forEachSetBit(ctx.outputsMask, [](size_t idx) { enginePins.coils[idx].setLow(); });
-
-	if (ctx.isOverdwellProtect) {
-		// The overdwell backup fired this spark before the spark event's angle came round. The spark
-		// event is still queued for that angle: take it out, or it would fire again there (with this
-		// spark's context) and then still be queued when the next cycle schedules it.
-		engine->module<TriggerScheduler>()->unschedule(&event.sparkEvent);
-		engine->outputChannels.overdwellSparkCounter++;
-	}
-
 #if EFI_TUNER_STUDIO
-	// ratio of desired dwell duration to actual dwell duration gives us some idea of how good is input trigger jitter
-	engine->outputChannels.dwellAccuracyRatio = actualDwellMs / intendedDwellMs;
+	engine->outputChannels.dwellAccuracyRatio = actualDwellMs / event.intendedDwell;
 #endif
-
-	// now that we've just fired a coil let's prepare the new schedule for the next engine revolution
-
-	angle_t dwellAngleDuration = engine->ignitionState.dwellAngle;
-	floatms_t sparkDwell = engine->ignitionState.getDwell();
-	if (std::isnan(dwellAngleDuration) || std::isnan(sparkDwell)) {
-		// we are here if engine has just stopped
+	if (!ctx.isExtraSpark) {
+		finishTrailing(event, ctx, nowNt);
+	}
+	if (event.finishingOldPlan) {
+		// Recovery owns the next plan. Do not open a knock window, launch
+		// another spark, or overwrite a plan prepared after resync.
 		return;
 	}
 
-	// If there are more sparks to fire, schedule them
-	if (ctx.sparksRemaining > 0 && !ctx.isOverdwellProtect) {
-		ctx.sparksRemaining--;
-		ctx.isExtraSpark = true;
-
-		efitick_t nextDwellStart = nowNt + engine->engineState.multispark.delay;
-		efitick_t nextFiring = nextDwellStart + engine->engineState.multispark.dwell;
-
-		// We can schedule both of these right away, since we're going for "asap" not "particular angle"
-		engine->scheduler.schedule("dwell", &event.dwellStartTimer, nextDwellStart, {&turnSparkPinHigh, ctx});
-		engine->scheduler.schedule(
-				"firing", &event.sparkEvent.scheduling, nextFiring, {fireSparkAndPrepareNextSchedule, ctx});
-	} else {
-		if (engineConfiguration->enableTrailingSparks && !ctx.isOverdwellProtect) {
-			// Trailing sparks are enabled - schedule an event for the corresponding trailing coil
-			scheduleByAngle(
-					&event.trailingSparkFire,
-					nowNt,
-					engine->engineState.trailingSparkAngle,
-					{&fireTrailingSpark, &enginePins.trailingCoils[event.cylinderNumber]});
-		}
-
-		// If all events have been scheduled, prepare for next time.
-		prepareCylinderIgnitionSchedule(dwellAngleDuration, sparkDwell, event);
+	angle_t dwellAngleDuration = engine->ignitionState.dwellAngle;
+	floatms_t sparkDwell = engine->ignitionState.getDwell();
+	if (!std::isfinite(dwellAngleDuration) || !std::isfinite(sparkDwell)) {
+		return;
 	}
 
+	bool scheduled = false;
+	if (event.sparksRemaining && !ctx.isOverdwellProtect && nowNt < pulse.deadline && getLimpManager()->allowIgnition()) {
+		event.sparksRemaining--;
+		ctx.isExtraSpark = true;
+		const auto& extra = engine->engineState.multispark;
+		efitick_t start = nowNt + extra.delay;
+		event.intendedDwell = extra.dwellMs;
+		if (scheduleCharge(event, ctx, start, extra.dwellMs)) {
+			scheduled = engine->scheduler.schedule("firing", &event.sparkEvent.scheduling, start + extra.dwell,
+												   {fireSparkAndPrepareNextSchedule, ctx});
+			if (!scheduled && matches(event.primary, ctx)) {
+				retirePrimary(event);
+			}
+		}
+	}
+	if (!scheduled) {
+		prepareCylinderIgnitionSchedule(dwellAngleDuration, sparkDwell, event);
+	}
 	engine->onSparkFireKnockSense(event.cylinderNumber);
 }
 
 void turnSparkPinHigh(IgnitionContext ctx) {
-	efitick_t nowNt = getTimeNowNt();
-
-	forEachSetBit(ctx.outputsMask, [](size_t idx) { enginePins.coils[idx].setHigh(); });
-
+	chibios_rt::CriticalSectionLocker csl;
 	auto& event = engine->ignitionEvents.elements[ctx.eventIndex];
+	auto& pulse = event.primary;
+	if (!matches(pulse, ctx) || pulse.state == PulseState::Charging) {
+		return;
+	}
 
+	bool early = pulse.state == PulseState::EarlyRelease;
+	if (!armCutoff(pulse, ctx, engine->ignitionEvents.chargedMask, fireSparkAndPrepareNextSchedule)) {
+		if (matches(pulse, ctx)) {
+			retirePrimary(event);
+		}
+		return;
+	}
+
+	efitick_t nowNt = getTimeNowNt();
 	event.actualDwellTimer.reset(nowNt);
+	forEachSetBit(ctx.outputsMask, [](size_t idx) { enginePins.coils[idx].setHigh(); });
 
 #if EFI_UNIT_TEST
 	if (engine->onIgnitionEvent) {
 		engine->onIgnitionEvent(ctx, true);
 	}
 #endif
-
-	if (engineConfiguration->enableTrailingSparks) {
-		IgnitionOutputPin* output = &enginePins.trailingCoils[event.cylinderNumber];
-		// Trailing sparks are enabled - schedule an event for the corresponding trailing coil
-		scheduleByAngle(
-				&event.trailingSparkCharge,
-				nowNt,
-				engine->engineState.trailingSparkAngle,
-				{&chargeTrailingSpark, output});
+	if (!ctx.isExtraSpark) {
+		startTrailing(event, ctx, nowNt);
+	}
+	if (early) {
+		fireSparkAndPrepareNextSchedule(ctx);
 	}
 }
 
@@ -269,45 +446,34 @@ static void scheduleSparkEvent(
 		angleOffset += engine->engineState.engineCycle;
 	}
 
+	chibios_rt::CriticalSectionLocker csl;
+	// A cancelled pending HIGH has no cutoff and no owner. Do not let
+	// its angle entry or a consumed early release block the next cycle.
+	if ((event.primary.state == PulseState::Pending || event.primary.state == PulseState::EarlyRelease) &&
+		!event.primary.charge.action) {
+		retirePrimary(event);
+	}
+	if (event.primary.state != PulseState::Idle || !engine->ignitionEvents.isReady) {
+		return;
+	}
+
 	engine->engineState.sparkCounter++;
 	event.wasSparkLimited = limitedSpark;
+	if (limitedSpark || !std::isfinite(event.sparkDwell) || event.sparkDwell <= 0) {
+		// No unowned LOW, stale dwell report, or knock window on a cut.
+		prepareCylinderIgnitionSchedule(engine->ignitionState.dwellAngle, dwellMs, event);
+		return;
+	}
 
 	IgnitionContext ctx;
 	ctx.outputsMask = event.calculateIgnitionOutputMask();
 	ctx.eventIndex = event.cylinderIndex;
-	ctx.sparksRemaining = limitedSpark ? 0 : engine->engineState.multispark.count;
-
-	efitick_t chargeTime;
-
-	/**
-	 * The start of charge is always within the current trigger event range, so just plain time-based scheduling
-	 */
-	if (!limitedSpark) {
-		/**
-		 * Note how we do not check if spark is limited or not while scheduling 'spark down'
-		 * This way we make sure that coil dwell started while spark was enabled would fire and not burn
-		 * the coil.
-		 */
-		chargeTime = scheduleByAngle(&event.dwellStartTimer, phase.timestamp, angleOffset, {&turnSparkPinHigh, ctx});
-	}
-
-	/**
-	 * Spark event is often happening during a later trigger event timeframe
-	 */
-
-	efiAssertVoid(ObdCode::CUSTOM_ERR_6591, !std::isnan(sparkAngle.angle), "findAngle#4");
-	assertAngleRange(sparkAngle.angle, "findAngle#a5", ObdCode::CUSTOM_ERR_6549);
-
-	bool scheduled = engine->module<TriggerScheduler>()->scheduleOrQueue(
-			&event.sparkEvent, sparkAngle, {fireSparkAndPrepareNextSchedule, ctx}, phase);
-
-	if (!scheduled && !limitedSpark) {
-		// If spark firing wasn't already scheduled, schedule the overdwell event at
-		// 1.5x nominal dwell, should the trigger disappear before its scheduled for real
-		efitick_t fireTime = chargeTime + (uint32_t)MSF2NT(1.5f * dwellMs);
-		ctx.isOverdwellProtect = true;
-		engine->scheduler.schedule(
-				"overdwell", &event.sparkEvent.scheduling, fireTime, {fireSparkAndPrepareNextSchedule, ctx});
+	event.sparksRemaining = engine->engineState.multispark.count;
+	event.intendedDwell = event.sparkDwell;
+	event.finishingOldPlan = false;
+	if (scheduleCharge(event, ctx, getTimeAfterAngle(phase.timestamp, angleOffset), dwellMs)) {
+		engine->module<TriggerScheduler>()->scheduleOrQueue(
+				&event.sparkEvent, sparkAngle, {fireSparkAndPrepareNextSchedule, ctx}, phase);
 	}
 }
 
@@ -332,13 +498,6 @@ void initializeIgnitionActions() {
 static void prepareIgnitionSchedule() {
 	ScopePerf perf(PE::PrepareIgnitionSchedule);
 
-	/**
-	 * TODO: warning. there is a bit of a hack here, todo: improve.
-	 * currently output signals/times dwellStartTimer from the previous revolutions could be
-	 * still used because they have crossed the revolution boundary
-	 * but we are already re-purposing the output signals, but everything works because we
-	 * are not affecting that space in memory. todo: use two instances of 'ignitionSignals'
-	 */
 	operation_mode_e operationMode = getEngineRotationState()->getOperationMode();
 	float maxAllowedDwellAngle = (int)(getEngineCycle(operationMode) / 2); // the cast is about making Coverity happy
 
@@ -368,7 +527,7 @@ void onTriggerEventSparkLogic(const EnginePhaseInfo& phase) {
 	bool limitedSpark = !getLimpManager()->allowIgnition().value;
 
 	const floatms_t dwellMs = engine->ignitionState.getDwell();
-	if (std::isnan(dwellMs) || dwellMs <= 0) {
+	if (!std::isfinite(dwellMs) || dwellMs <= 0) {
 		warning(ObdCode::CUSTOM_DWELL, "invalid dwell to handle: %.2f", dwellMs);
 		return;
 	}

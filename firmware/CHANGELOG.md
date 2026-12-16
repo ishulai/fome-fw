@@ -44,6 +44,7 @@ or
  - Select Shadow, Disabled or Active in Traction control. Active permits ignition retard after sensor qualification on every start, including after importing an Active tune. The previous Enable checkbox is ignored.
 
 ### Fixed
+ - Keep coil charging time bounded when spark timing changes or a trigger tooth arrives early. Preserve in-flight spark timing across decoder errors when a valid release is available.
  - Mark the shared BusFault entry as a Thumb function on Cortex-M7.
  - Reject invalid inverse throttle flow and park the air request and trim on invalid dispatcher inputs.
  - Bound airflow telemetry and report invalid torque inputs without changing the fuel calculation.

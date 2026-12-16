@@ -26,10 +26,12 @@ TEST(trigger, map_cam_by_magic_point) {
 
 	ASSERT_EQ(0, engine->triggerCentral.triggerState.m_camResyncCounter);
 
-	// Nothing should have been scheduled yet
-	ASSERT_EQ(1, engine->scheduler.size());
-	scheduling_s* next = engine->scheduler.getForUnitTest(0);
-	eth.assertEvent5("spark down#0", 0, (void*)fireSparkAndPrepareNextSchedule, 188333);
+	// A phase cut owns no coil and must not issue an unpaired release.
+	ASSERT_EQ(0, engine->scheduler.size());
+	EXPECT_EQ(0, engine->ignitionEvents.chargedMask);
+	for (size_t i = 0; i < engine->engineState.cylinderCount; i++) {
+		EXPECT_FALSE(enginePins.coils[i].getLogicValue());
+	}
 
 	engine->outputChannels.instantMAPValue = 120;
 	eth.smartFireTriggerEvents2(/*count*/ 4, /*delayMs*/ 200);
