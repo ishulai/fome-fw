@@ -607,8 +607,9 @@ void IgnitionEventList::onTooth(const EnginePhaseInfo& phase) {
 			turn -= turnsPerCycle;
 		}
 	}
-	priorFutureStarts = haveTooth && adjustment == phaseAdjustment && phase.timestamp > tooth.timestamp &&
-								phase.currentEngPhase == tooth.nextEngPhase ? futureStarts : 0;
+	const bool contiguous = haveTooth && adjustment == phaseAdjustment && phase.timestamp > tooth.timestamp &&
+							phase.currentEngPhase == tooth.nextEngPhase;
+	priorFutureStarts = contiguous ? futureStarts : 0;
 	futureStarts = 0;
 	phaseAdjustment = adjustment;
 	haveTooth = true;
@@ -668,12 +669,15 @@ void fireSparkAndPrepareNextSchedule(IgnitionContext ctx) {
 			notice(InFlightChange);
 		}
 	}
-	float actualDwellMs = event.actualDwellTimer.getElapsedSeconds(nowNt) * 1e3;
-	float minDwell = 0.8f * event.intendedDwell;
-	if (!ctx.isOverdwellProtect && nowNt < pulse.deadline && actualDwellMs < minDwell) {
+	// Use the timer's whole microseconds directly. Converting elapsed
+	// seconds through milliseconds can round a 40 us deficit below 40,
+	// causing an early retry and a second minimum retry interval.
+	const float actualDwellUs = event.actualDwellTimer.getElapsedUs(nowNt);
+	const float minDwellUs = 800.0f * event.intendedDwell;
+	if (!ctx.isOverdwellProtect && nowNt < pulse.deadline && actualDwellUs < minDwellUs) {
 		notice(Minimum);
 		event.sparksRemaining = 0;
-		float extraTimeUs = std::max(10.0f, (minDwell - actualDwellMs) * 1e3f);
+		const float extraTimeUs = std::max(10.0f, std::ceil(minDwellUs - actualDwellUs));
 		// If the minimum cannot be reached in time, let the cutoff win.
 		if (USF2NT(extraTimeUs) < static_cast<float>(UINT32_MAX)) {
 			efitick_t retry = nowNt + (uint32_t)USF2NT(extraTimeUs);
@@ -698,7 +702,7 @@ void fireSparkAndPrepareNextSchedule(IgnitionContext ctx) {
 	}
 #endif
 #if EFI_TUNER_STUDIO
-	engine->outputChannels.dwellAccuracyRatio = actualDwellMs / event.intendedDwell;
+	engine->outputChannels.dwellAccuracyRatio = actualDwellUs / (1000.0f * event.intendedDwell);
 #endif
 	if (!ctx.isExtraSpark) {
 		finishTrailing(event, ctx, nowNt);
@@ -824,6 +828,22 @@ static bool skipSpark() {
 	return false;
 }
 
+static void rememberFutureStart(IgnitionEvent& event, bool observed, bool limitedSpark,
+								float latest, float untilLatest) {
+	auto& list = engine->ignitionEvents;
+	chibios_rt::CriticalSectionLocker csl;
+	if (!list.isReady || limitedSpark || FlashInterlock::busy()) {
+		return;
+	}
+	if (!observed) {
+		// The same unwrapped TDC is retained until a start is admitted
+		// or the observation chain breaks. No timer or output is owned.
+		const auto turns = std::round((list.tooth.currentEngPhase.angle + untilLatest - latest) / 360);
+		event.passage = list.turn + static_cast<int32_t>(turns);
+	}
+	list.futureStarts |= 1u << event.cylinderIndex;
+}
+
 static void scheduleSparkEvent(bool limitedSpark, IgnitionEvent& event, float dwellMs, bool odd,
 							   float duration, float searchWidth) {
 	auto& list = engine->ignitionEvents;
@@ -841,12 +861,29 @@ static void scheduleSparkEvent(bool limitedSpark, IgnitionEvent& event, float dw
 		const auto tdc = engine->cylinders[event.cylinderNumber].getAngleOffset();
 		const auto latestTarget = tdc - engineConfiguration->minimumIgnitionTiming;
 		const auto latest = latestTarget - duration;
-		auto untilLatest = wrapAngleMethod(latest - list.tooth.currentEngPhase.angle);
-		if (odd && untilLatest >= 360) {
-			untilLatest -= 360;
+		const auto here = list.tooth.currentEngPhase.angle;
+		const auto period = odd ? 360.0f : engine->engineState.engineCycle;
+		bool observed = list.priorFutureStarts & bit;
+		float untilLatest = latest - here;
+		if (observed) {
+			untilLatest += 360.0f * static_cast<int32_t>(event.passage - list.turn);
+			// A shorter dwell may bring the preceding passage back
+			// into range. History for its successor cannot cover it.
+			if (untilLatest >= period) {
+				observed = false;
+			}
 		}
-		const bool observed = list.priorFutureStarts & bit;
-		if (!observed && untilLatest > searchWidth) {
+		if (!observed) {
+			untilLatest = wrapAngleMethod(latest - here);
+			if (odd && untilLatest >= 360) {
+				untilLatest -= 360;
+			}
+		}
+		if (untilLatest > searchWidth) {
+			// Even the earliest legal start is still ahead. A change
+			// in dwell or speed can move that entire window past us
+			// by the next tooth, so retain the same proof of approach.
+			rememberFutureStart(event, observed, limitedSpark, latest, untilLatest);
 			return;
 		}
 		const auto liveTarget = event.unwrappedTarget();
@@ -859,19 +896,9 @@ static void scheduleSparkEvent(bool limitedSpark, IgnitionEvent& event, float dw
 			// crank between teeth. Only recover a passage seen approaching
 			// on the preceding tooth. The first observation after sync,
 			// a skipped tooth or a fresh preparation cannot prove that.
-			const auto here = list.tooth.currentEngPhase.angle;
-			const auto remaining = observed
-					? liveTarget + 360.0f * static_cast<int32_t>(event.passage - list.turn) - here - duration
-					: untilLatest + liveTarget - latestTarget;
+			const auto remaining = untilLatest + liveTarget - latestTarget;
 			if (remaining > 0) {
-				chibios_rt::CriticalSectionLocker csl;
-				if (list.isReady && !limitedSpark && !FlashInterlock::busy()) {
-					if (!observed) {
-						const auto turns = std::round((here + untilLatest - latest) / 360);
-						event.passage = list.turn + static_cast<int32_t>(turns);
-					}
-					list.futureStarts |= bit;
-				}
+				rememberFutureStart(event, observed, limitedSpark, latest, untilLatest);
 				return;
 			}
 			if (!observed) {

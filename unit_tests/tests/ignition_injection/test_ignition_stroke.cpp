@@ -269,3 +269,101 @@ TEST(IgnitionStroke, RecoveredStartHonorsSkipForWholePassage) {
 		EXPECT_FALSE(enginePins.coils[pin].getLogicValue());
 	}
 }
+
+// An increase in live dwell moves
+// the earliest possible start window relative to the preceding tooth.
+TEST(IgnitionStroke, ReachableAdvanceWithDwellIncrease) {
+	for (float nominal : {3.0f, 2.0f}) {
+		SCOPED_TRACE(nominal);
+		EngineTestHelper eth(engine_type_e::TEST_ENGINE);
+		strokeSetup(6, 1000, 35, nominal);
+		OutputRecorder recorder;
+		for (int angle = 384; angle < 468; angle += 6) {
+			if (angle == 414) {
+				strokeClock(1000, 3);
+				engine->cylinders[1].setIgnitionTimingBtdc(50);
+			}
+			strokeStep(eth, 1000, angle, 1000);
+		}
+		checkPairOnce(recorder);
+		for (int pin : {1, 4}) {
+			auto pulses = recorder.pulses(OutputKind::Coil, pin);
+			ASSERT_EQ(1u, pulses.size());
+			EXPECT_NEAR(107667, pulses[0].endUs, 2);
+		}
+	}
+}
+
+TEST(IgnitionStroke, ReachableAdvanceWithSpeedIncrease) {
+	EngineTestHelper eth(engine_type_e::TEST_ENGINE);
+	strokeSetup(6, 1000, 35, 3);
+	OutputRecorder recorder;
+	for (int angle = 378; angle < 408; angle += 6) {
+		strokeStep(eth, 1000, angle, 1000);
+	}
+	strokeClock(1500, 3);
+	engine->cylinders[1].setIgnitionTimingBtdc(50);
+	for (int angle = 408; angle < 468; angle += 6) {
+		strokeStep(eth, 1500, angle, 667);
+	}
+	checkPairOnce(recorder);
+	for (int pin : {1, 4}) {
+		auto pulses = recorder.pulses(OutputKind::Coil, pin);
+		ASSERT_EQ(1u, pulses.size());
+		EXPECT_NEAR(105000, pulses[0].startUs, 2);
+		EXPECT_NEAR(107445, pulses[0].endUs, 2);
+	}
+}
+
+TEST(IgnitionStroke, ShorterDwellCannotBorrowNextPassageHistory) {
+	for (bool reachable : {false, true}) {
+		EngineTestHelper eth(engine_type_e::TEST_ENGINE);
+		strokeSetup(6, 1000, 20, 5);
+		OutputRecorder recorder;
+		// At 462 even the latest possible HIGH (460) has passed.
+		strokeStep(eth, 1000, 462, 1000);
+		strokeClock(1000, 3);
+		if (reachable) {
+			engine->cylinders[1].setIgnitionTimingBtdc(-10);
+		}
+		for (int angle = 468; angle < 516; angle += 6) {
+			strokeStep(eth, 1000, angle, 1000);
+		}
+		for (int pin : {1, 4}) {
+			auto pulses = recorder.pulses(OutputKind::Coil, pin);
+			ASSERT_EQ(reachable ? 1u : 0u, pulses.size());
+			if (reachable) {
+				EXPECT_NEAR(101667, pulses[0].startUs, 2);
+				EXPECT_NEAR(104667, pulses[0].endUs, 2);
+			}
+		}
+	}
+}
+
+TEST(IgnitionStroke, FortyMicrosecondDeficitNeedsOnlyOneRetry) {
+	for (int rpm : {430, 1000}) {
+		EngineTestHelper eth(engine_type_e::TEST_ENGINE);
+		strokeSetup(6, rpm, 10, 3);
+		OutputRecorder recorder;
+		// Publish the advance 2360 us before the desired release.
+		const double restore = 455 - 2360 * rpm * 0.000006;
+		for (int a = -6; a <= 24; a += 6) {
+			eth.setTimeAndInvokeEventsUs(110000 + llround(a * 1e6 / (6 * rpm)));
+			if (a == 0) {
+				engine->cylinders[1].setIgnitionTimingBtdc(25);
+			}
+			EngPhase p{static_cast<float>(restore + a)}, q{static_cast<float>(restore + a + 6)};
+			EnginePhaseInfo phase{getTimeNowNt(), getTriggerCentral()->toTrgPhase(p),
+								  getTriggerCentral()->toTrgPhase(q), p, q};
+			engine->module<TriggerScheduler>()->onEnginePhase(rpm, phase);
+			onTriggerEventSparkLogic(phase);
+		}
+		checkPairOnce(recorder);
+		for (int pin : {1, 4}) {
+			auto pulses = recorder.pulses(OutputKind::Coil, pin);
+			ASSERT_EQ(1u, pulses.size());
+			EXPECT_EQ(110000, pulses[0].startUs);
+			EXPECT_EQ(112400, pulses[0].endUs);
+		}
+	}
+}
