@@ -76,8 +76,17 @@ private:
 
 // Find the throttle position that gives the specified flow
 float ThrottleModelBase::throttlePositionForFlow(float flow, float pressureRatio, float p_up, float iat) const {
+	// A nonfinite target must not take the wide-open saturation branch.
+	if (!(flow > 0 && std::isfinite(flow) && p_up > 0 && std::isfinite(p_up) && iat > -273 && std::isfinite(iat) &&
+		  pressureRatio >= 0 && std::isfinite(pressureRatio))) {
+		return 0;
+	}
+
 	// What does the bare throttle flow at wide open?
 	float wideOpenFlow = partThrottleFlow(100, pressureRatio, p_up, iat);
+	if (!(wideOpenFlow > 0) || !std::isfinite(wideOpenFlow)) {
+		return 0;
+	}
 
 	// If the target flow is more than the throttle can flow, return 100% since the throttle
 	// can't open any further
@@ -87,7 +96,9 @@ float ThrottleModelBase::throttlePositionForFlow(float flow, float pressureRatio
 	}
 
 	InverseFlowSolver solver(this, flow, pressureRatio, p_up, iat);
-	return solver.solve(50, 0.1).value_or(0);
+	// The result also feeds signed, hundredth-percent crossover telemetry.
+	float angle = solver.solve(50, 0.1).value_or(0);
+	return angle >= 0 && angle <= 100 ? angle : 0;
 }
 
 // Pressure ratio at which the throttle effectively stops being the flow restriction - matches the

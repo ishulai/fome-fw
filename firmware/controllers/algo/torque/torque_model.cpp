@@ -265,11 +265,14 @@ void AirmassDispatcher::update(float targetAirmassPerCycle, float actualAirmassP
 
 	// No airflow if the engine isn't turning or nothing is being requested. Park the trim
 	// integrator at zero so it can't wind up while the throttle is held closed.
-	if (rpm <= 0 || targetAirmassPerCycle <= 0) {
+	auto park = [&] {
 		m_throttleRequest = 0;
 		m_airmassTrim = 0;
 		m_trimITerm = 0;
-		return;
+	};
+	if (!(rpm > 0 && rpm <= 65535 && targetAirmassPerCycle > 0 && targetAirmassPerCycle <= 65 &&
+		  actualAirmassPerCycle >= 0 && actualAirmassPerCycle <= 65)) {
+		return park();
 	}
 
 	auto& trimCfg = engineConfiguration->torqueModel;
@@ -284,6 +287,10 @@ void AirmassDispatcher::update(float targetAirmassPerCycle, float actualAirmassP
 
 	float iat = Sensor::get(SensorType::Iat).value_or(20);
 	float map = Sensor::getOrZero(SensorType::Map);
+	if (!(tip > 0) || !std::isfinite(tip) || !(map >= 0) || !(iat > -273.15f) || !std::isfinite(iat) ||
+		authority > 100 || !std::isfinite(trimCfg.airmassTrimKi) || !std::isfinite(trimCfg.airmassTrimKp)) {
+		return park();
+	}
 	float pressureRatio = map / tip;
 
 	// Closed-loop trim: a small PI that drives measured airmass to target. The output is a
@@ -302,6 +309,10 @@ void AirmassDispatcher::update(float targetAirmassPerCycle, float actualAirmassP
 	}
 	float targetFlow = airmassPerCycle * rpm / 60;
 
+	if (!std::isfinite(targetFlow) || !std::isfinite(pressureRatio)) {
+		return park();
+	}
+
 	// The throttle's flow for a given angle depends on the pressure ratio across it.
 	// Use the measured MAP rather than inverting VE for a target: it needs no VE table
 	// (not every airmass mode has a credible one), it's exact in steady state, and the
@@ -309,6 +320,10 @@ void AirmassDispatcher::update(float targetAirmassPerCycle, float actualAirmassP
 	// returns 100% when the requested flow exceeds wide-open capacity, and clamps the
 	// pressure-ratio correction internally (so map >= tip is safe).
 	float solved = engine->module<ThrottleModel>()->throttlePositionForFlow(targetFlow, pressureRatio, tip, iat);
+
+	if (!(solved >= 0 && solved <= 100)) {
+		return park();
+	}
 
 	// Engine-limited (wide-open) regime. Near MAP == TIP there's almost no pressure drop across the
 	// blade, so the throttle is no longer the restriction: opening further recovers no airflow, and

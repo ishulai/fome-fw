@@ -242,3 +242,18 @@ TEST(AirmassDispatcher, BleedsTrimWhenEngineLimited) {
 	EXPECT_FLOAT_EQ(torqueModel.getThrottleRequest(), 100);
 	EXPECT_NEAR(disp.getAirmassTrim(), 0, 0.05f * windup);
 }
+
+TEST(AirmassDispatcher, InvalidAirParksThrottleAndTrim) {
+	EngineTestHelper eth(engine_type_e::TEST_ENGINE);
+	setupAirpath(eth);
+	auto& dispatcher = engine->module<TorqueModel>().unmock().airmassDispatcher;
+	for (float bad : {NAN, INFINITY, -INFINITY, -1.0f, 70.0f}) {
+		dispatcher.update(1, 0);
+		ASSERT_GT(dispatcher.getThrottleRequest(), 0);
+		dispatcher.update(1, bad);
+		EXPECT_EQ(dispatcher.getThrottleRequest(), 0);
+		EXPECT_EQ(dispatcher.getAirmassTrim(), 0);
+		dispatcher.update(bad, 1);
+		EXPECT_EQ(dispatcher.getThrottleRequest(), 0);
+	}
+}

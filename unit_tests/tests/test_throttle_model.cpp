@@ -118,3 +118,11 @@ TEST(ThrottleModel, BigEngineSmallThrottle) {
 	EXPECT_NEAR(343.4, model.estimateThrottleFlow(100, 100, 95, 0), 1e-1);
 	// ^   part throttle model   ^
 }
+
+TEST(ThrottleModel, InvalidCrossoverCannotCommandWideOpen) {
+	MockThrottleModel model;
+	for (float flow : {NAN, INFINITY, -INFINITY, -1.0f, 0.0f}) {
+		EXPECT_CALL(model, maxEngineFlow(::testing::_)).WillOnce(::testing::Return(flow));
+		EXPECT_EQ(model.crossoverAngle(100, 20), 0);
+	}
+}
