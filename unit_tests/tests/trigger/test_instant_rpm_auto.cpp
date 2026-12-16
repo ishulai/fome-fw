@@ -35,3 +35,36 @@ TEST(instantRpm, teethPerEngineCycle) {
 	// Only the primary wheel counts, the 4 teeth of this trigger's cam wheel don't help
 	EXPECT_EQ(2u, getPrimaryTeethPerCycle(trigger_type_e::TT_MAZDA_MIATA_NA));
 }
+
+TEST(instantRpm, cylinderChannelsSaturateWithoutClippingHistory) {
+	EngineTestHelper eth(engine_type_e::TEST_ENGINE);
+	eth.setTriggerType(trigger_type_e::TT_12_TOOTH_CRANK);
+	engineConfiguration->instantRpmRange = 90;
+	engineConfiguration->cylContributionWindow = 90;
+	engineConfiguration->cylContributionPhase = 0;
+
+	auto& tc = engine->triggerCentral;
+	auto& details = tc.triggerFormDetails;
+	const auto previous = tc.triggerShape.findAngleIndex(&details, 630);
+	ASSERT_EQ(details.eventAngles[0], 0);
+	ASSERT_EQ(details.eventAngles[previous], 630);
+
+	EnginePhaseInfo phase{};
+	phase.currentEngPhase = EngPhase{0};
+	phase.nextEngPhase = EngPhase{1};
+	auto sample = [&](int elapsedUs, int rpm, int delta) {
+		phase.timestamp = phase.timestamp + US2NT(20000);
+		tc.instantRpm.timeOfLastEvent[previous] = phase.timestamp - US2NT(elapsedUs);
+		tc.instantRpm.updateInstantRpm(tc.triggerShape, &details, 0, phase);
+		EXPECT_EQ(engine->outputChannels.cylinderRpm[0], rpm);
+		EXPECT_EQ(engine->outputChannels.cylinderRpmDelta[0], delta);
+	};
+
+	// A quarter revolution in 200 us gives 75,000 RPM. Repeating it must produce zero delta.
+	sample(200, UINT16_MAX, INT8_MAX);
+	EXPECT_FLOAT_EQ(tc.instantRpm.getInstantRpm(), 75000.0f);
+	sample(200, UINT16_MAX, 0);
+	sample(15000, 1000, INT8_MIN);
+	sample(16000, 937, -62);
+	sample(15000, 1000, 62);
+}

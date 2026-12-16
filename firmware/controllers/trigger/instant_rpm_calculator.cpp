@@ -143,8 +143,14 @@ void InstantRpmCalculator::updateCylinderContribution(
 		if (isPhaseInRange(EngPhase{measurementAngle}, phaseInfo)) {
 			if (auto rpm = calculateInstantRpm(
 						triggerShape, triggerFormDetails, current_index, nowNt32, measurementWindow)) {
-				engine->outputChannels.cylinderRpm[i] = rpm.Value;
-				engine->outputChannels.cylinderRpmDelta[i] = rpm.Value - m_lastCylRpm;
+				if (!std::isfinite(rpm.Value)) {
+					continue;
+				}
+
+				// Limit only the logged channels. Keep the full measurement for the next delta.
+				const float delta = rpm.Value - m_lastCylRpm;
+				engine->outputChannels.cylinderRpm[i] = std::clamp<float>(rpm.Value, 0, UINT16_MAX);
+				engine->outputChannels.cylinderRpmDelta[i] = std::clamp<float>(delta, INT8_MIN, INT8_MAX);
 				m_lastCylRpm = rpm.Value;
 			}
 		}

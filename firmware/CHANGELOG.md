@@ -44,6 +44,7 @@ or
  - Select Shadow, Disabled or Active in Traction control. Active permits ignition retard after sensor qualification on every start, including after importing an Active tune. The previous Enable checkbox is ignored.
 
 ### Fixed
+ - Limit logged cylinder RPM and RPM differences to their channel ranges to prevent wraparound.
  - Reject spark bench commands outside the TunerStudio limits before converting to timer values.
  - Cancel spark bench starts when an ignition pin changes and prevent the idle watchdog from ending a newly owned pulse.
  - Keep coil charging time bounded when spark timing changes or a trigger tooth arrives early. Preserve in-flight spark timing across decoder errors when a valid release is available.
