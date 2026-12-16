@@ -75,9 +75,13 @@ void Engine::periodicSlowCallback() {
 		triggerCentral.vvtTriggerConfiguration[camIndex].update();
 	}
 
-	// If it's been too long since the last trigger event, the engine has stopped.
-	if (!triggerCentral.engineMovedRecently(getTimeNowNt()) && !rpmCalculator.isStopped()) {
-		OnTriggerSynchronizationLost();
+	{
+		// A trigger interrupt between the timeout test and the reset could
+		// otherwise retire a new start, including its ignition releases.
+		chibios_rt::CriticalSectionLocker lock;
+		if (!rpmCalculator.isStopped() && !triggerCentral.engineMovedRecently(getTimeNowNt())) {
+			OnTriggerSynchronizationLost();
+		}
 	}
 #endif // EFI_SHAFT_POSITION_INPUT
 
@@ -246,7 +250,6 @@ void Engine::OnTriggerStateProperState(efitick_t nowNt) {
 
 void Engine::OnTriggerSynchronizationLost() {
 	tcSession.revoke(TcSession::Stop::Sync);
-	efiPrintf("engine stopped");
 
 	rpmCalculator.setStopSpinning();
 
@@ -314,33 +317,32 @@ void Engine::setConfig() {
 
 void Engine::efiWatchdog() {
 #if EFI_ENGINE_CONTROL && EFI_SHAFT_POSITION_INPUT
-	if (isRunningPwmTest) {
-		return;
-	}
-
-	if (module<PrimeController>()->isPriming()) {
-		return;
-	}
-
-	if (!getTriggerCentral()->isSpinningJustForWatchdog) {
-		if (!isRunningBenchTest() && enginePins.stopPins()) {
-			// todo: make this a firmwareError assuming functional tests would run
-			warning(ObdCode::CUSTOM_ERR_2ND_WATCHDOG, "Some pins were turned off by 2nd pass watchdog");
+	bool firstPass;
+	{
+		chibios_rt::CriticalSectionLocker lock;
+		if (isRunningPwmTest || module<PrimeController>()->isPriming()) {
+			return;
 		}
-		return;
+
+		firstPass = triggerCentral.isSpinningJustForWatchdog;
+		if (firstPass) {
+			if (triggerCentral.engineMovedRecently()) {
+				return;
+			}
+			triggerCentral.isSpinningJustForWatchdog = false;
+			ignitionEvents.invalidate();
+		} else if (isRunningBenchTest()) {
+			return;
+		}
 	}
 
-	if (engine->triggerCentral.engineMovedRecently()) {
-		// Engine moved recently, no need to safe pins.
-		return;
+	// stopPins rechecks ownership after releasing the lock above.
+	const bool changed = enginePins.stopPins();
+	if (firstPass) {
+		efiPrintf("Engine stopped, safing pins");
+	} else if (changed) {
+		warning(ObdCode::CUSTOM_ERR_2ND_WATCHDOG, "Some pins were turned off by 2nd pass watchdog");
 	}
-
-	getTriggerCentral()->isSpinningJustForWatchdog = false;
-	ignitionEvents.invalidate();
-
-	efiPrintf("Engine stopped, safing pins");
-
-	enginePins.stopPins();
 #endif // EFI_ENGINE_CONTROL && EFI_SHAFT_POSITION_INPUT
 }
 

@@ -134,3 +134,56 @@ TEST(IgnitionCamShift, PreexistingTrimOnCompanion) {
 		EXPECT_EQ(0, engine->module<TriggerScheduler>()->getQueueSizeForUnitTest());
 	}
 }
+
+TEST(IgnitionCamShift, PreserveEnergizedReleaseAcrossPhaseCorrection) {
+	// At 438 degrees HIGH already occurred, and the release angle has
+	// not yet reached the tooth that will convert it into an absolute time.
+	exerciseCamShift(438, false);
+}
+
+TEST(IgnitionCamShift, PreserveConvertedReleaseAcrossPhaseCorrection) {
+	// At 456 degrees the old LOW has already executed. Trigger a cam shift
+	// just after the tooth at 450 degrees while that LOW is armed instead.
+	for (bool reverse : {false, true}) {
+		SCOPED_TRACE(reverse);
+		EngineTestHelper eth(engine_type_e::TEST_ENGINE);
+		prepareCamShift();
+		auto& trigger = engine->triggerCentral;
+		auto& state = trigger.triggerState;
+		const int remainder = state.getCrankSynchronizationCounter() % 2;
+		if (reverse) {
+			ASSERT_FLOAT_EQ(360, trigger.syncAndReport(2, 1 - remainder));
+		}
+		engine->cylinders[reverse ? 1 : 4].setIgnitionTimingBtdc(0);
+		initializeIgnitionActions();
+		OutputRecorder recorder;
+		for (int angle = 432; angle < 894; angle += 6) {
+			auto tooth = [&](int mechanical) -> TrgPhase {
+				return {wrapAngleMethod(mechanical + trigger.triggerShape.tdcPosition +
+										engineConfiguration->globalTriggerAngleOffset)};
+			};
+			const auto now = tooth(angle);
+			const auto next = tooth(angle + 6);
+			EnginePhaseInfo phase{getTimeNowNt(), now, next, trigger.toEngPhase(now), trigger.toEngPhase(next)};
+			engine->module<TriggerScheduler>()->onEnginePhase(1000, phase);
+			onTriggerEventSparkLogic(phase);
+			if (angle == 450) {
+				ASSERT_TRUE(enginePins.coils[1].getLogicValue());
+				ASSERT_FLOAT_EQ(reverse ? 0 : 360, trigger.syncAndReport(2, reverse ? remainder : 1 - remainder));
+			}
+			eth.moveTimeForwardAndInvokeEventsUs(1000);
+		}
+		for (int pin : {1, 4}) {
+			const auto pulses = recorder.pulses(OutputKind::Coil, pin);
+			ASSERT_EQ(2u, pulses.size());
+			EXPECT_NEAR(103833, pulses[0].endUs, 1);
+			EXPECT_NEAR(163833, pulses[1].endUs, 1);
+			for (const auto& pulse : pulses) {
+				EXPECT_NEAR(3, pulse.durationMs(), 0.002f);
+				EXPECT_FALSE(pulse.stillActive);
+			}
+		}
+		EXPECT_EQ(0, engine->scheduler.size());
+		EXPECT_EQ(0, engine->module<TriggerScheduler>()->getQueueSizeForUnitTest());
+	}
+}

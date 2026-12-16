@@ -239,3 +239,59 @@ TEST(IgnitionDispatch, OldBenchReleaseCannotStealNewBenchCharge) {
 	EXPECT_FALSE(pulses[0].stillActive);
 	dispatchIdle();
 }
+
+TEST(IgnitionDispatch, WatchdogStopCannotReleaseNewEngineOwner) {
+	EngineTestHelper eth(engine_type_e::TEST_ENGINE);
+	dispatchSetup();
+	engineConfiguration->enableTrailingSparks = false;
+	enginePins.coils[1].initPin("watchdog ignition", Gpio::A6);
+	ASSERT_TRUE(enginePins.coils[1].isInitialized());
+	OutputRecorder recorder;
+	// Model trigger + dwell interrupts after the slow thread's stopped
+	// decision, before the GPIO sweep. No further tooth will arrive.
+	engine->triggerCentral.isSpinningJustForWatchdog = true;
+	onTriggerEventSparkLogic(dispatchWindow(450, 474));
+	eth.moveTimeForwardAndInvokeEventsUs(1000);
+	EXPECT_TRUE(enginePins.coils[1].getLogicValue());
+	EXPECT_FALSE(enginePins.stopPins());
+	EXPECT_TRUE(enginePins.coils[1].getLogicValue());
+	eth.moveTimeForwardAndInvokeEventsUs(5000);
+	enginePins.coils[1].deInit();
+	for (int pin : {1, 4}) {
+		auto pulses = recorder.pulses(OutputKind::Coil, pin);
+		ASSERT_EQ(1u, pulses.size());
+		EXPECT_NEAR(100333, pulses[0].startUs, 1);
+		EXPECT_NEAR(103333, pulses[0].endUs, 1);
+		EXPECT_FALSE(pulses[0].stillActive);
+	}
+	dispatchIdle();
+}
+
+TEST(IgnitionDispatch, WatchdogStopCannotReleaseNewBenchOwner) {
+	EngineTestHelper eth(engine_type_e::TEST_ENGINE);
+	dispatchSetup();
+	enginePins.coils[1].initPin("watchdog ignition", Gpio::A6);
+	ASSERT_TRUE(enginePins.coils[1].isInitialized());
+	OutputRecorder recorder;
+	ASSERT_TRUE(FlashInterlock::requestBench());
+	const auto now = getTimeNowNt();
+	EXPECT_TRUE(FlashInterlock::pulse(&enginePins.coils[1], now + US2NT(50), now + US2NT(3050)));
+	eth.moveTimeForwardAndInvokeEventsUs(1000);
+	FlashInterlock::finishBench();
+	EXPECT_TRUE(enginePins.coils[1].getLogicValue());
+	EXPECT_FALSE(enginePins.stopPins());
+	EXPECT_TRUE(enginePins.coils[1].getLogicValue());
+	eth.moveTimeForwardAndInvokeEventsUs(5000);
+	// A stray high with no valid owner must still be shut off.
+	enginePins.coils[1].setHigh();
+	EXPECT_TRUE(enginePins.stopPins());
+	EXPECT_FALSE(enginePins.coils[1].getLogicValue());
+	enginePins.coils[1].deInit();
+	auto pulses = recorder.pulses(OutputKind::Coil, 1);
+	ASSERT_EQ(2u, pulses.size());
+	EXPECT_EQ(100050, pulses[0].startUs);
+	EXPECT_EQ(103050, pulses[0].endUs);
+	EXPECT_FALSE(pulses[0].stillActive);
+	EXPECT_FALSE(pulses[1].stillActive);
+	dispatchIdle();
+}

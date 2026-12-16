@@ -8,6 +8,9 @@
 
 #include "pch.h"
 #include "engine_sniffer.h"
+#if EFI_ENGINE_CONTROL && EFI_SHAFT_POSITION_INPUT
+#include "flash_interlock.h"
+#endif
 
 #include "drivers/gpio/gpio_ext.h"
 
@@ -212,10 +215,25 @@ static void releaseUnlessConfiguredAs(OutputPin& output, brain_pin_e pin, pin_ou
 bool EnginePins::stopPins() {
 	bool result = false;
 	for (int i = 0; i < MAX_CYLINDER_COUNT; i++) {
-		result |= coils[i].stop();
-		result |= injectors[i].stop();
-		result |= injectorsStage2[i].stop();
-		result |= trailingCoils[i].stop();
+		bool changed;
+		{
+			// A new trigger or bench HIGH can preempt the slow watchdog
+			// between channels. Recheck before forcing any new owner LOW.
+			chibios_rt::CriticalSectionLocker lock;
+#if EFI_ENGINE_CONTROL && EFI_SHAFT_POSITION_INPUT
+			if (engine->triggerCentral.isSpinningJustForWatchdog || FlashInterlock::drivingBenchCoil()) {
+				break;
+			}
+#endif
+			changed = coils[i].stop();
+			changed |= injectors[i].stop();
+			changed |= injectorsStage2[i].stop();
+			changed |= trailingCoils[i].stop();
+		}
+		if (changed) {
+			result = true;
+			efiPrintf("Watchdog turned off outputs on channel %d", i + 1);
+		}
 	}
 	return result;
 }
@@ -402,7 +420,6 @@ void NamedOutputPin::setLow() {
 bool NamedOutputPin::stop() {
 	if (isInitialized() && getLogicValue()) {
 		setValue(false);
-		efiPrintf("turning off %s", m_name);
 		return true;
 	}
 
