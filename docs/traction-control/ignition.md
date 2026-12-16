@@ -44,3 +44,9 @@ A flag indicates the scheduling condition. It does not assign delivered retard t
 ## Verification boundary
 
 Timer dispatch still depends on a functioning clock, queue, interrupt service and output driver. The 1.5 multiplier is an inherited software guard. Electrical limits require coil-specific current and temperature measurements. Verify timing against the crank reference, interrupt latency under load, stack margins, shared outputs, clock rollover and off-state behavior on an instrumented bench before any engine use. Offline tests cannot authorize an engine restart.
+
+## Late withdrawal and output reassignment
+
+A target can advance across the nominal start between adjacent teeth. A cylinder previously observed approaching its charge opportunity can still start immediately when the new nominal start has passed. Only a contiguous observation of the same passage with ignition permission can supply this evidence. After a missing tooth, phase reset, deliberate skip or new preparation, the scheduler cannot create an earlier observation. The minimum dwell and cutoff still apply.
+
+A pending ignition command cannot follow an output to a different pad, including its first physical assignment. Registration rechecks this under the pin lock. Attaching an unused member of a pair must preserve the scheduled release of a charged companion and cancel any unstarted extra pulse. Removing a live output can force an early release. Keep all outputs idle before changing assignments.

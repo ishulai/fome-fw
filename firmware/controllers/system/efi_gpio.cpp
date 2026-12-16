@@ -285,6 +285,16 @@ void EnginePins::reset() {
 	}
 }
 
+#if EFI_ENGINE_CONTROL
+// Caller holds the GPIO lock. A first assignment can still have pending
+// logical events. Preserve a charged companion's existing release when
+// there is no old physical pad to discharge.
+static void retireIgnitionMapping(OutputPin& output, uint16_t primary, uint16_t trailing) {
+	FlashInterlock::retireBenchPin(output);
+	engine->ignitionEvents.invalidate(primary, trailing, !output.isInitialized());
+}
+#endif
+
 void EnginePins::stopIgnitionPins() {
 	// Discharge through the old mapping before releasing a pin. Never force
 	// unrelated coils to fire on an ordinary configuration update.
@@ -294,14 +304,9 @@ void EnginePins::stopIgnitionPins() {
 			return;
 		}
 #if EFI_ENGINE_CONTROL
-		// Also retire a pending test on an unassigned output before
-		// that OutputPin is attached to a real pad for the first time.
-		FlashInterlock::retireBenchPin(output);
+		retireIgnitionMapping(output, primary, trailing);
 #endif
 		if (output.isInitialized()) {
-#if EFI_ENGINE_CONTROL
-			engine->ignitionEvents.invalidate(primary, trailing);
-#endif
 			output.deInit();
 		}
 	};
@@ -580,6 +585,23 @@ void OutputPin::initPin(
 		firmwareError("%s invalid pin_output_mode_e %d %s", msg, outputMode, hwPortname(brainPin));
 		return;
 	}
+
+#if EFI_ENGINE_CONTROL
+	// A trigger or bench command may have arrived since unregisterPins.
+	// Close that window while still under the lock that publishes the pad.
+	if (!isConfiguredAs(brainPin, outputMode)) {
+		for (size_t i = 0; i < MAX_CYLINDER_COUNT; i++) {
+			if (this == &enginePins.coils[i]) {
+				retireIgnitionMapping(*this, 1u << i, 0);
+				break;
+			}
+			if (this == &enginePins.trailingCoils[i]) {
+				retireIgnitionMapping(*this, 0, 1u << i);
+				break;
+			}
+		}
+	}
+#endif
 
 #if EFI_PROD_CODE
 #if (BOARD_EXT_GPIOCHIPS > 0)

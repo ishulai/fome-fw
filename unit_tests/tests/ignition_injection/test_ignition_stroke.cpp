@@ -147,3 +147,125 @@ TEST(IgnitionStroke, NativeTickLowWordWrap) {
 	EXPECT_NEAR(crossing - 1167, pulses[0].startUs, 1);
 	EXPECT_NEAR(crossing + 1833, pulses[0].endUs, 1);
 }
+
+// The previous preparation contains
+// the 15-degree retard. Its withdrawal becomes visible after the nominal
+// unretarded HIGH but with enough time for >=80% nominal dwell.
+TEST(IgnitionStroke, RecoverReachableAdvanceAfterPreparedRetard) {
+	for (int restore : {432, 438}) {
+		EngineTestHelper eth(engine_type_e::TEST_ENGINE);
+		strokeSetup(6, 1000, 10, 3);
+		OutputRecorder recorder;
+		for (int angle = 408; angle < 516; angle += 6) {
+			if (angle == restore) {
+				engine->cylinders[1].setIgnitionTimingBtdc(25);
+			}
+			strokeStep(eth, 1000, angle, 1000);
+		}
+		checkPairOnce(recorder);
+		for (int pin : {1, 4}) {
+			auto pulses = recorder.pulses(OutputKind::Coil, pin);
+			ASSERT_EQ(1u, pulses.size());
+			EXPECT_NEAR(107833, pulses[0].endUs, 2) << "restore " << restore;
+			EXPECT_GE(pulses[0].endUs - pulses[0].startUs, 2399);
+		}
+	}
+}
+
+TEST(IgnitionStroke, RecoverAtTimingLimitAndAcrossZero) {
+	for (bool wraps : {false, true}) {
+		EngineTestHelper eth(engine_type_e::TEST_ENGINE);
+		strokeSetup(6, 1000, wraps ? -10 : 35, 3);
+		OutputRecorder recorder;
+		// 480 - 50 = 430, or 720 + 2 = 722. In each case 16 degrees
+		// remain, 2 degrees after the new nominal start.
+		const int restore = wraps ? 706 : 414;
+		for (int angle = restore - 30; angle < restore + 54; angle += 6) {
+			if (angle == restore) {
+				engine->cylinders[wraps ? 0 : 1].setIgnitionTimingBtdc(wraps ? -2 : 50);
+			}
+			strokeStep(eth, 1000, angle, 1000);
+		}
+		for (int pin : {wraps ? 0 : 1, wraps ? 5 : 4}) {
+			auto pulses = recorder.pulses(OutputKind::Coil, pin);
+			ASSERT_EQ(1u, pulses.size());
+			EXPECT_NEAR(105000, pulses[0].startUs, 2);
+			EXPECT_NEAR(107667, pulses[0].endUs, 2);
+			EXPECT_FALSE(pulses[0].stillActive);
+		}
+	}
+}
+
+TEST(IgnitionStroke, LateAdvanceStillRequiresMinimumDwell) {
+	EngineTestHelper eth(engine_type_e::TEST_ENGINE);
+	strokeSetup(6, 1000, 10, 3);
+	OutputRecorder recorder;
+	for (int angle = 408; angle < 516; angle += 6) {
+		if (angle == 444) {
+			// Only 11 degrees remain, less than 2.4 ms.
+			engine->cylinders[1].setIgnitionTimingBtdc(25);
+		}
+		strokeStep(eth, 1000, angle, 1000);
+	}
+	checkPairOnce(recorder);
+	for (int pin : {1, 4}) {
+		auto pulses = recorder.pulses(OutputKind::Coil, pin);
+		ASSERT_EQ(1u, pulses.size());
+		EXPECT_NEAR(106000, pulses[0].startUs, 2);
+		EXPECT_NEAR(108400, pulses[0].endUs, 2);
+	}
+	EXPECT_TRUE(engine->torqueReductionController.sparkLimitFlags & 2);
+	EXPECT_TRUE(engine->torqueReductionController.sparkLimitFlags & 4);
+}
+
+TEST(IgnitionStroke, NoAdvanceRecoveryWithoutContiguousPermission) {
+	enum class Gap { First, MissedTooth, Disabled, Error, Reprepared };
+	for (auto gap : {Gap::First, Gap::MissedTooth, Gap::Disabled, Gap::Error, Gap::Reprepared}) {
+		SCOPED_TRACE(static_cast<int>(gap));
+		EngineTestHelper eth(engine_type_e::TEST_ENGINE);
+		strokeSetup(6, 1000, 10, 3);
+		OutputRecorder recorder;
+		if (gap != Gap::First) {
+			strokeStep(eth, 1000, 426, 1000);
+			if (gap != Gap::MissedTooth) {
+				engineConfiguration->isIgnitionEnabled = gap != Gap::Disabled;
+				strokeStep(eth, 1000, 432, 1000);
+				engineConfiguration->isIgnitionEnabled = true;
+			}
+			if (gap == Gap::Error) {
+				engine->triggerCentral.triggerState.onTriggerError();
+			} else if (gap == Gap::Reprepared) {
+				initializeIgnitionActions();
+			}
+		}
+		engine->cylinders[1].setIgnitionTimingBtdc(25);
+		// The old prepared start at 452 is still ahead. Do not invent
+		// a retroactive charge for the 437 start at first sight.
+		strokeStep(eth, 1000, 438, 1000);
+		strokeStep(eth, 1000, 444, 1000);
+		for (int pin : {1, 4}) {
+			EXPECT_TRUE(recorder.pulses(OutputKind::Coil, pin).empty());
+			EXPECT_FALSE(enginePins.coils[pin].getLogicValue());
+		}
+	}
+}
+
+TEST(IgnitionStroke, RecoveredStartHonorsSkipForWholePassage) {
+	EngineTestHelper eth(engine_type_e::TEST_ENGINE);
+	strokeSetup(6, 1000, 10, 3);
+	OutputRecorder recorder;
+	for (int angle = 408; angle < 516; angle += 6) {
+		if (angle == 438) {
+			engine->cylinders[1].setIgnitionTimingBtdc(25);
+			engine->softSparkLimiter.setTargetSkipRatio(1);
+		} else if (angle == 444) {
+			engine->cylinders[1].setIgnitionTimingBtdc(10);
+			engine->softSparkLimiter.setTargetSkipRatio(0);
+		}
+		strokeStep(eth, 1000, angle, 1000);
+	}
+	for (int pin : {1, 4}) {
+		EXPECT_TRUE(recorder.pulses(OutputKind::Coil, pin).empty());
+		EXPECT_FALSE(enginePins.coils[pin].getLogicValue());
+	}
+}

@@ -375,3 +375,72 @@ TEST(IgnitionDispatch, AbortedSpinUpAllowsRetryOnlyAfterMotionTimeout) {
 	EXPECT_FALSE(engine->triggerCentral.isSpinningJustForWatchdog);
 	EXPECT_TRUE(FlashInterlock(true));
 }
+
+// A pin-only edit does not necessarily rebuild the cylinder layout.
+// An interrupt may also arm a fresh timer between stop and start.
+TEST(IgnitionDispatch, PendingEnginePulseCannotFollowFirstPinAssignment) {
+	for (bool trailing : {false, true}) {
+		for (bool inGap : {false, true}) {
+			SCOPED_TRACE(trailing);
+			SCOPED_TRACE(inGap);
+			EngineTestHelper eth(engine_type_e::TEST_ENGINE);
+			dispatchSetup();
+			auto& pin = trailing ? enginePins.trailingCoils[1] : enginePins.coils[1];
+			ASSERT_FALSE(pin.isInitialized());
+			auto& mapping = trailing ? engineConfiguration->trailingCoilPins[1] : engineConfiguration->ignitionPins[1];
+			if (inGap) {
+				mapping = Gpio::A7;
+				enginePins.unregisterPins();
+			}
+			onTriggerEventSparkLogic(dispatchWindow(450, 474));
+			eth.moveTimeForwardAndInvokeEventsUs(trailing ? 800 : 100);
+			ASSERT_FALSE(pin.getLogicValue());
+			if (!inGap) {
+				mapping = Gpio::A7;
+				enginePins.unregisterPins();
+			}
+			pin.initPin("new ignition", Gpio::A7);
+			eth.moveTimeForwardAndInvokeEventsUs(800);
+			EXPECT_FALSE(pin.getLogicValue()) << "previous delayed HIGH followed first assignment";
+			eth.moveTimeForwardAndInvokeEventsUs(6000);
+			pin.deInit();
+			dispatchIdle();
+		}
+	}
+}
+
+TEST(IgnitionDispatch, NewPinCannotShortenChargedCompanionOrInheritExtraSpark) {
+	EngineTestHelper eth(engine_type_e::TEST_ENGINE);
+	dispatchSetup();
+	engineConfiguration->enableTrailingSparks = false;
+	auto& extra = engine->engineState.multispark;
+	extra.count = 1;
+	extra.delay = efidur_t{(uint32_t)USF2NT(500)};
+	extra.dwell = efidur_t{(uint32_t)USF2NT(1000)};
+	extra.dwellMs = 1;
+	auto& companion = enginePins.coils[4];
+	auto& added = enginePins.coils[1];
+	engineConfiguration->ignitionPinMode = OM_DEFAULT;
+	engineConfiguration->ignitionPins[4] = Gpio::A6;
+	companion.initPin("existing companion", Gpio::A6);
+	OutputRecorder recorder;
+	onTriggerEventSparkLogic(dispatchWindow(450, 474));
+	eth.moveTimeForwardAndInvokeEventsUs(800);
+	ASSERT_TRUE(companion.getLogicValue());
+	ASSERT_FALSE(added.isInitialized());
+	engineConfiguration->ignitionPins[1] = Gpio::A7;
+	enginePins.unregisterPins();
+	added.initPin("new companion", Gpio::A7);
+	EXPECT_TRUE(companion.getLogicValue());
+	EXPECT_FALSE(added.getLogicValue());
+	eth.moveTimeForwardAndInvokeEventsUs(6000);
+	added.deInit();
+	companion.deInit();
+	dispatchIdle();
+	const auto pulses = recorder.pulses(OutputKind::Coil, 4);
+	ASSERT_EQ(1u, pulses.size());
+	EXPECT_NEAR(100333, pulses[0].startUs, 1);
+	EXPECT_NEAR(103333, pulses[0].endUs, 1);
+	EXPECT_FALSE(pulses[0].stillActive);
+	EXPECT_EQ(1u, recorder.pulses(OutputKind::Coil, 1).size());
+}

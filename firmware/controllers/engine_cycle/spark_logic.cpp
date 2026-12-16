@@ -243,6 +243,7 @@ bool IgnitionEventList::isQuiescent() const {
 void IgnitionEventList::discardPhase() {
 	chibios_rt::CriticalSectionLocker csl;
 	isReady = false;
+	priorFutureStarts = futureStarts = 0;
 	tracking = 0;
 	for (auto& event : elements) {
 		// No new edges from an old plan except to discharge an owned coil.
@@ -288,10 +289,11 @@ void IgnitionEventList::discardPhase() {
 	}
 }
 
-void IgnitionEventList::invalidate(uint16_t primary, uint16_t trailing) {
+void IgnitionEventList::invalidate(uint16_t primary, uint16_t trailing, bool pendingOnly) {
 	chibios_rt::CriticalSectionLocker csl;
 	isReady = false;
-	const bool reset = primary == UINT16_MAX && trailing == UINT16_MAX;
+	priorFutureStarts = futureStarts = 0;
+	const bool reset = !pendingOnly && primary == UINT16_MAX && trailing == UINT16_MAX;
 	if (reset) {
 		haveTooth = false;
 	}
@@ -308,10 +310,15 @@ void IgnitionEventList::invalidate(uint16_t primary, uint16_t trailing) {
 			retireTrailing(event);
 		}
 		if (event.primary.state != PulseState::Idle && (event.primary.mask & primary)) {
-			notice(PhaseLost | ProtectionAtRisk);
-			retirePrimary(event);
+			if (pendingOnly && event.primary.state == PulseState::Charging) {
+				event.sparksRemaining = 0;
+			} else {
+				notice(PhaseLost | ProtectionAtRisk);
+				retirePrimary(event);
+			}
 		}
-		if (event.trailing.state != PulseState::Idle && (event.trailing.mask & trailing)) {
+		if (event.trailing.state != PulseState::Idle && (event.trailing.mask & trailing) &&
+			(!pendingOnly || event.trailing.state != PulseState::Charging)) {
 			retireTrailing(event);
 		}
 	}
@@ -600,6 +607,9 @@ void IgnitionEventList::onTooth(const EnginePhaseInfo& phase) {
 			turn -= turnsPerCycle;
 		}
 	}
+	priorFutureStarts = haveTooth && adjustment == phaseAdjustment && phase.timestamp > tooth.timestamp &&
+								phase.currentEngPhase == tooth.nextEngPhase ? futureStarts : 0;
+	futureStarts = 0;
 	phaseAdjustment = adjustment;
 	haveTooth = true;
 	tooth = phase;
@@ -822,18 +832,21 @@ static void scheduleSparkEvent(bool limitedSpark, IgnitionEvent& event, float dw
 	}
 	float offset;
 	uint32_t passage;
+	const auto bit = 1u << event.cylinderIndex;
 	if (!locateStart(event.dwellAngle, event.preparedDuration, event.preparedTarget, odd, offset, passage)) {
 		// A newly advanced target (including TC retirement) may need a
 		// start on an earlier tooth. The configured timing range bounds
 		// the possible start window. Avoid a live timing calculation on
 		// most teeth, especially at high cylinder counts.
 		const auto tdc = engine->cylinders[event.cylinderNumber].getAngleOffset();
-		const auto latest = tdc - engineConfiguration->minimumIgnitionTiming - duration;
+		const auto latestTarget = tdc - engineConfiguration->minimumIgnitionTiming;
+		const auto latest = latestTarget - duration;
 		auto untilLatest = wrapAngleMethod(latest - list.tooth.currentEngPhase.angle);
 		if (odd && untilLatest >= 360) {
 			untilLatest -= 360;
 		}
-		if (untilLatest > searchWidth) {
+		const bool observed = list.priorFutureStarts & bit;
+		if (!observed && untilLatest > searchWidth) {
 			return;
 		}
 		const auto liveTarget = event.unwrappedTarget();
@@ -842,7 +855,30 @@ static void scheduleSparkEvent(bool limitedSpark, IgnitionEvent& event, float dw
 		}
 		const auto start = wrapAngleMethod(liveTarget - duration);
 		if (!locateStart(start, duration, liveTarget, odd, offset, passage)) {
-			return;
+			// A withdrawal of retard can move nominal HIGH behind the
+			// crank between teeth. Only recover a passage seen approaching
+			// on the preceding tooth. The first observation after sync,
+			// a skipped tooth or a fresh preparation cannot prove that.
+			const auto here = list.tooth.currentEngPhase.angle;
+			const auto remaining = observed
+					? liveTarget + 360.0f * static_cast<int32_t>(event.passage - list.turn) - here - duration
+					: untilLatest + liveTarget - latestTarget;
+			if (remaining > 0) {
+				chibios_rt::CriticalSectionLocker csl;
+				if (list.isReady && !limitedSpark && !FlashInterlock::busy()) {
+					if (!observed) {
+						const auto turns = std::round((here + untilLatest - latest) / 360);
+						event.passage = list.turn + static_cast<int32_t>(turns);
+					}
+					list.futureStarts |= bit;
+				}
+				return;
+			}
+			if (!observed) {
+				return;
+			}
+			passage = event.passage;
+			offset = 0;
 		}
 	}
 
@@ -850,6 +886,8 @@ static void scheduleSparkEvent(bool limitedSpark, IgnitionEvent& event, float dw
 	if (FlashInterlock::busy() || !list.isReady || event.waitingForTooth || event.primary.state != PulseState::Idle) {
 		return;
 	}
+	list.priorFutureStarts &= ~bit;
+	list.futureStarts &= ~bit;
 
 	// A 360-degree cam correction can transfer the very same physical
 	// passage to a companion slot. Compare crank TDC and pin membership
@@ -884,6 +922,7 @@ static void scheduleSparkEvent(bool limitedSpark, IgnitionEvent& event, float dw
 
 void initializeIgnitionActions() {
 	IgnitionEventList& list = engine->ignitionEvents;
+	list.priorFutureStarts = list.futureStarts = 0;
 	angle_t dwellAngle = engine->ignitionState.dwellAngle;
 	floatms_t sparkDwell = engine->ignitionState.getDwell();
 	if (std::isnan(engine->cylinders[0].getIgnitionTimingBtdc()) || std::isnan(dwellAngle)) {

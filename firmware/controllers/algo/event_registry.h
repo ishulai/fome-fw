@@ -104,6 +104,10 @@ public:
 	uint16_t trailingMask = 0;
 	bool isReady = false;
 	uint16_t tracking = 0;
+	// Uncommitted slots whose live HIGH was still ahead. A prior
+	// observation is valid only on the next contiguous tooth.
+	uint16_t futureStarts = 0;
+	uint16_t priorFutureStarts = 0;
 	EnginePhaseInfo tooth{};
 	float degreeUs = 0;
 	uint32_t turn = 0;
@@ -116,8 +120,9 @@ public:
 
 	// Discard obsolete angle plans while finishing coils already charging.
 	void discardPhase();
-	// Forced shutdown or removal of a physical output.
-	void invalidate(uint16_t primary = UINT16_MAX, uint16_t trailing = UINT16_MAX);
+	// During first assignment, cancel unstarted work but let charged
+	// companions finish. Shutdown or removal must also discharge outputs.
+	void invalidate(uint16_t primary = UINT16_MAX, uint16_t trailing = UINT16_MAX, bool pendingOnly = false);
 };
 
 IgnitionEventList* getIgnitionEvents();
