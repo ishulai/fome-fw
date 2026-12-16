@@ -32,6 +32,7 @@ or
 
 ### Breaking Changes
  - Enter TPS, accelerator pedal and ETB settings manually. Automatic calibration controls are unavailable to prevent startup synchronization from overwriting sensor calibration.
+ - CAN wheel speed, vehicle speed and brake decoding now use CAN1. Matching source frames on CAN2 are counted and ignored.
 
 ### Added
  - Enable EFI_PRESERVE_RESIDENT_BOOT to keep the resident bootloader, boot address and startup brownout setting unchanged.

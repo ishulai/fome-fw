@@ -198,7 +198,7 @@ void processCanRxMessage(CanBusIndex busIndex, const CANRxFrame& frame, efitick_
 
 	// todo: convert to CanListener or not?
 	// Vss is configurable, should we handle it here:
-	processCanRxVss(frame, nowNt);
+	processCanRxVss(frame, nowNt, busIndex);
 
 	processCanRxImu(frame);
 

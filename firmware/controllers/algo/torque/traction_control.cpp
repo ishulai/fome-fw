@@ -290,3 +290,37 @@ expected<float> TractionController::getTorqueLimit(float torqueRequested) {
 
 	return engineCeiling;
 }
+
+TractionController::Reason TractionController::wheelCondition(float lf, float rf, float lr, float rr) {
+	if (!std::isfinite(lf) || !std::isfinite(rf) || !std::isfinite(lr) || !std::isfinite(rr)) {
+		return Reason::WheelInvalid;
+	}
+	const auto& cfg = engineConfiguration->tractionControl;
+	float left = cfg.drivenAxleIsFront ? lr : lf;
+	float right = cfg.drivenAxleIsFront ? rr : rf;
+	float reference = std::max(left, right);
+	if (reference <= 0 || reference < cfg.minimumSpeed) {
+		return Reason::LowSpeed;
+	}
+
+	float slowest = std::min({lf, rf, lr, rr});
+	if (slowest < kMinWheelSpeedRatio * reference) {
+		return Reason::Implausible;
+	}
+	return (left + right) / 2 < cfg.minimumSpeed ? Reason::LowSpeed : Reason::None;
+}
+
+void TcSession::revoke(Stop why) {
+	chibios_rt::CriticalSectionLocker lock;
+	m_generation = 0;
+	m_reason = why;
+	if (++m_epoch == 0) {
+		++m_epoch;
+	}
+	if (why == Stop::Config) {
+		m_applied = false;
+	}
+	if (why == Stop::Latch) {
+		m_latched = true;
+	}
+}

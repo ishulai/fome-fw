@@ -29,6 +29,7 @@
 #include "torque_reduction_controller.h"
 #include "torque_model.h"
 #include "traction_control.h"
+#include "tc_session.h"
 #include "trigger_scheduler.h"
 #include "main_relay.h"
 #include "ac_control.h"
@@ -255,6 +256,7 @@ public:
 	TorqueReductionController torqueReductionController;
 
 	TractionController tractionController;
+	TcSession tcSession;
 
 #if EFI_ANTILAG_SYSTEM
 	AntilagSystemBase antilagController;

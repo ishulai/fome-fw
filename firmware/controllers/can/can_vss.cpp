@@ -11,20 +11,29 @@
 
 #include "can_vss.h"
 #include "rate_sensor.h"
+#include "traction_control.h"
 
 static bool isInit = false;
 
+// Readers and publishers use the same critical section, including rejected events.
+static CanWheelSnapshot snapshot = {};
 static uint32_t malformedFrames = 0;
 
 // Whether this is the frame a decoder wants: its standard ID, with at least the bytes the decoder reads. One with
 // the ID but not the shape is malformed, and decoding it would read bytes that aren't in it.
-static bool isFrame(const CANRxFrame& frame, uint32_t sid, uint8_t length) {
+static bool isFrame(const CANRxFrame& frame, uint32_t sid, uint8_t length, bool brake = false) {
 	if (!isStandardFrame(frame, sid)) {
 		return false;
 	}
 
 	if (!hasDataBytes(frame, length)) {
+		chibios_rt::CriticalSectionLocker csl;
 		malformedFrames++;
+		snapshot.wheelSinceFault = snapshot.brakeSinceFault = false;
+		if (brake) {
+			// Interrupt TC qualification without publishing a new verdict to other brake consumers.
+			snapshot.notOffBrakeFrames++;
+		}
 		return false;
 	}
 
@@ -100,7 +109,7 @@ expected<float> processW202(const CANRxFrame& frame) {
 #define UHP_SPEED_QUANT 0.1f
 
 expected<float> processMk100UhpVss(const CANRxFrame& frame) {
-	if (CAN_SID(frame) != UHP_01_CANID) {
+	if (!isStandardFrame(frame, UHP_01_CANID) || !hasDataBytes(frame, 8)) {
 		return unexpected;
 	}
 
@@ -174,7 +183,7 @@ static constexpr float NcWss(uint16_t data) {
 
 static expected<WssResult> processMx5NcWss(const CANRxFrame& frame) {
 	// NC ABS wheel speed frame
-	if (CAN_SID(frame) != 0x4b0) {
+	if (!isFrame(frame, 0x4b0, 8)) {
 		return unexpected;
 	}
 
@@ -182,7 +191,7 @@ static expected<WssResult> processMx5NcWss(const CANRxFrame& frame) {
 }
 
 static expected<WssResult> processMk100UhpWss(const CANRxFrame& frame) {
-	if (CAN_SID(frame) != UHP_01_CANID) {
+	if (!isFrame(frame, UHP_01_CANID, 6)) {
 		return unexpected;
 	}
 
@@ -194,6 +203,9 @@ static expected<WssResult> processMk100UhpWss(const CANRxFrame& frame) {
 
 	// There's no quality flag for the individual wheels, each one signals invalid in-band instead
 	if (lf == 0xFFF || rf == 0xFFF || lr == 0xFFF || rr == 0xFFF) {
+		// Preserve the existing registry behavior, but retain the rejected observation for TC.
+		chibios_rt::CriticalSectionLocker csl;
+		snapshot.invalidWheelFrames++;
 		return unexpected;
 	}
 
@@ -215,7 +227,7 @@ static expected<WssResult> tryDecodeWss(can_vss_nbc_e type, const CANRxFrame& fr
 
 static expected<CanBrakeStatus> processBMW_e90Brake(const CANRxFrame& frame) {
 	// E90 MK60e5 brake status frame
-	if (!isFrame(frame, 0x19E, 6)) {
+	if (!isFrame(frame, 0x19E, 6, true)) {
 		return unexpected;
 	}
 
@@ -230,9 +242,11 @@ static expected<CanBrakeStatus> processBMW_e90Brake(const CANRxFrame& frame) {
 		case 1:
 			return CanBrakeStatus::On;
 		case 0:
-		case 3:
-			// The switch is valid and off, which is all a hardwired brake switch would tell us
 			return CanBrakeStatus::Off;
+		case 3:
+			// The switch is valid and off, which is all a hardwired brake switch would tell us, but the module's
+			// own pressure check is missing
+			return CanBrakeStatus::OffWithoutPressure;
 		default:
 			return CanBrakeStatus::Invalid;
 	}
@@ -240,7 +254,7 @@ static expected<CanBrakeStatus> processBMW_e90Brake(const CANRxFrame& frame) {
 
 static expected<CanBrakeStatus> processMk100UhpBrake(const CANRxFrame& frame) {
 	// MK 100 UHP brake pressure/pedal frame
-	if (CAN_SID(frame) != UHP_04_CANID) {
+	if (!isFrame(frame, UHP_04_CANID, 1, true)) {
 		return unexpected;
 	}
 
@@ -279,9 +293,55 @@ static constexpr float brakeTimeoutMs = 500;
 static bool brakeSwitchState = false;
 static Timer brakeSwitchTimer;
 
-// What the last brake status frame said, valid or not, and when it came
-static CanBrakeStatus brakeStatus = CanBrakeStatus::NeverReceived;
-static Timer brakeStatusTimer;
+static bool sameSource(const CanWheelSnapshot& s) {
+	return s.source == engineConfiguration->canVssNbcType && s.wssToVss == engineConfiguration->wssToVssMode &&
+		   s.scaling == engineConfiguration->canVssScaling;
+}
+
+// Nothing from before counts: a value from then would otherwise read as valid until it times out
+static void resetSource() {
+	engine->tcSession.revoke(TcSession::Stop::Source);
+	canSpeed.invalidate();
+	wssLf.invalidate();
+	wssRf.invalidate();
+	wssLr.invalidate();
+	wssRr.invalidate();
+	brakeSwitchTimer.init();
+
+	chibios_rt::CriticalSectionLocker csl;
+	uint32_t generation = snapshot.sourceGeneration + 1;
+	snapshot = {};
+	snapshot.sourceGeneration = generation;
+	snapshot.source = engineConfiguration->canVssNbcType;
+	snapshot.wssToVss = engineConfiguration->wssToVssMode;
+	snapshot.scaling = engineConfiguration->canVssScaling;
+	snapshot.brake = CanBrakeStatus::NeverReceived;
+}
+
+bool canVssOwnsWheelSensors() {
+	return isInit;
+}
+
+bool getCanWheelSnapshot(CanWheelSnapshot& out) {
+	if (!isInit) {
+		return false;
+	}
+
+	switch (engineConfiguration->canVssNbcType) {
+		case BMW_e90:
+		case Mx5_NC:
+		case MK100_UHP:
+			break;
+		default:
+			// No wheel speed frame to decode: the wheel speeds, if any, come from elsewhere
+			return false;
+	}
+
+	chibios_rt::CriticalSectionLocker csl;
+	out = snapshot;
+	out.malformedFrames = malformedFrames;
+	return true;
+}
 
 expected<bool> getCanBrakePedalState() {
 	if (!isInit || brakeSwitchTimer.hasElapsedMs(brakeTimeoutMs)) {
@@ -291,19 +351,35 @@ expected<bool> getCanBrakePedalState() {
 	return brakeSwitchState;
 }
 
+bool canVssProvidesBrakeStatus() {
+	if (!isInit) {
+		return false;
+	}
+
+	switch (engineConfiguration->canVssNbcType) {
+		case BMW_e90:
+		case MK100_UHP:
+			return true;
+		default:
+			return false;
+	}
+}
+
 CanBrakeStatus getCanBrakeStatus() {
-	if (!isInit || brakeStatus == CanBrakeStatus::NeverReceived) {
+	CanWheelSnapshot s;
+	if (!getCanWheelSnapshot(s) || !s.brakeFrames) {
 		return CanBrakeStatus::NeverReceived;
 	}
 
-	if (brakeStatusTimer.hasElapsedMs(brakeTimeoutMs)) {
+	if (getTimeNowNt() - s.brakeNt >= MS2NT(brakeTimeoutMs)) {
 		return CanBrakeStatus::Timeout;
 	}
 
-	return brakeStatus;
+	return s.brake;
 }
 
 uint32_t getCanVssMalformedFrameCount() {
+	chibios_rt::CriticalSectionLocker csl;
 	return malformedFrames;
 }
 
@@ -337,9 +413,46 @@ static SensorResult average(SensorResult a, SensorResult b) {
 	return (a.Value + b.Value) / 2;
 }
 
-void processCanRxVss(const CANRxFrame& frame, efitick_t nowNt) {
+// The bus the CAN VSS source is on: CAN1
+static constexpr CanBusIndex canVssBus = CanBusIndex::Bus0;
+
+// Whether a frame has one of the selected decoder's IDs
+static bool isSourceFrame(const CANRxFrame& frame) {
+	if (CAN_ISX(frame)) {
+		return false;
+	}
+	switch (engineConfiguration->canVssNbcType) {
+		case BMW_e90:
+			return CAN_SID(frame) == 0x0CE || CAN_SID(frame) == 0x19E || CAN_SID(frame) == 0x1A0;
+		case MK100_UHP:
+			return CAN_SID(frame) == UHP_01_CANID || CAN_SID(frame) == UHP_04_CANID;
+		case Mx5_NC:
+			return CAN_SID(frame) == 0x4b0;
+		case BMW_e46:
+			return CAN_SID(frame) == 0x1F0;
+		case W202:
+			return CAN_SID(frame) == 0x200;
+		default:
+			return false;
+	}
+}
+
+void processCanRxVss(const CANRxFrame& frame, efitick_t nowNt, CanBusIndex bus) {
 	if (!engineConfiguration->enableCanVss || !isInit) {
 		return;
+	}
+
+	if (bus != canVssBus) {
+		if (isSourceFrame(frame)) {
+			chibios_rt::CriticalSectionLocker csl;
+			snapshot.otherBusFrames++;
+		}
+		return;
+	}
+
+	// A live edit of the source takes effect with the next frame: start over then, not with a mix of both
+	if (!sameSource(snapshot)) {
+		resetSource();
 	}
 
 	auto type = engineConfiguration->canVssNbcType;
@@ -350,13 +463,19 @@ void processCanRxVss(const CANRxFrame& frame, efitick_t nowNt) {
 	}
 
 	if (auto brake = tryDecodeBrake(type, frame)) {
-		brakeStatus = brake.Value;
-		brakeStatusTimer.reset(nowNt);
-
 		// A frame saying the module doesn't know leaves the last verdict to time out
 		if (brake.Value != CanBrakeStatus::Invalid) {
 			brakeSwitchState = brake.Value == CanBrakeStatus::On;
 			brakeSwitchTimer.reset(nowNt);
+		}
+
+		chibios_rt::CriticalSectionLocker csl;
+		snapshot.brakeFrames++;
+		snapshot.brakeSinceFault = true;
+		snapshot.brakeNt = nowNt;
+		snapshot.brake = brake.Value;
+		if (brake.Value != CanBrakeStatus::Off) {
+			snapshot.notOffBrakeFrames++;
 		}
 	}
 
@@ -386,6 +505,29 @@ void processCanRxVss(const CANRxFrame& frame, efitick_t nowNt) {
 			default:
 				break;
 		}
+
+		// Do the floating-point work outside the critical section. Only publish evidence here.
+		using Reason = TractionController::Reason;
+		auto condition = lf && rf && lr && rr
+				? TractionController::wheelCondition(lf.Value, rf.Value, lr.Value, rr.Value)
+				: Reason::WheelInvalid;
+
+		// After every sensor above, so the snapshot never holds part of a frame
+		chibios_rt::CriticalSectionLocker csl;
+		snapshot.wheelFrames++;
+		snapshot.wheelSinceFault = true;
+		snapshot.wheelNt = nowNt;
+		snapshot.wheels[0] = lf;
+		snapshot.wheels[1] = rf;
+		snapshot.wheels[2] = lr;
+		snapshot.wheels[3] = rr;
+		if (condition == Reason::WheelInvalid) {
+			snapshot.invalidWheelFrames++;
+		} else if (condition == Reason::Implausible) {
+			snapshot.implausibleFrames++;
+		} else if (condition == Reason::LowSpeed) {
+			snapshot.lowSpeedFrames++;
+		}
 	}
 }
 
@@ -405,6 +547,7 @@ void stopCanVss() {
 	wssLr.unregister();
 	wssRr.unregister();
 
+	engine->tcSession.revoke(TcSession::Stop::Source);
 	isInit = false;
 }
 
@@ -420,17 +563,14 @@ void startCanVss(bool /*isStartup*/) {
 	}
 
 	if (isInit) {
+		// Still running: a new decoder, scaling or vehicle speed mode starts over, anything else changes nothing
+		if (!sameSource(snapshot)) {
+			resetSource();
+		}
 		return;
 	}
 
-	// Nothing from before a restart counts: a value from then would otherwise read as valid until it times out
-	canSpeed.invalidate();
-	wssLf.invalidate();
-	wssRf.invalidate();
-	wssLr.invalidate();
-	wssRr.invalidate();
-	brakeSwitchTimer.init();
-	brakeStatus = CanBrakeStatus::NeverReceived;
+	resetSource();
 
 	canSpeed.Register();
 	wssLf.Register();

@@ -777,7 +777,8 @@ TEST(CanMk60e5Brake, Status) {
 	rx(brakeFrame(0));
 	EXPECT_EQ(getCanBrakeStatus(), CanBrakeStatus::Off);
 	rx(brakeFrame(3));
-	EXPECT_EQ(getCanBrakeStatus(), CanBrakeStatus::Off);
+	EXPECT_EQ(getCanBrakeStatus(), CanBrakeStatus::OffWithoutPressure);
+	EXPECT_FALSE(getCanBrakePedalState().value_or(true));
 
 	// The module says it doesn't know: reported at once, even though the last verdict is still held
 	rx(brakeFrame(1));
