@@ -8,7 +8,7 @@
 
 #include "pch.h"
 #include "engine_sniffer.h"
-#if EFI_ENGINE_CONTROL && EFI_SHAFT_POSITION_INPUT
+#if EFI_ENGINE_CONTROL
 #include "flash_interlock.h"
 #endif
 
@@ -290,7 +290,15 @@ void EnginePins::stopIgnitionPins() {
 	// unrelated coils to fire on an ordinary configuration update.
 	auto release = [](OutputPin& output, brain_pin_e pin, uint16_t primary, uint16_t trailing) {
 		chibios_rt::CriticalSectionLocker csl;
-		if (output.isInitialized() && !output.isConfiguredAs(pin, engineConfiguration->ignitionPinMode)) {
+		if (output.isConfiguredAs(pin, engineConfiguration->ignitionPinMode)) {
+			return;
+		}
+#if EFI_ENGINE_CONTROL
+		// Also retire a pending test on an unassigned output before
+		// that OutputPin is attached to a real pad for the first time.
+		FlashInterlock::retireBenchPin(output);
+#endif
+		if (output.isInitialized()) {
 #if EFI_ENGINE_CONTROL
 			engine->ignitionEvents.invalidate(primary, trailing);
 #endif

@@ -295,3 +295,62 @@ TEST(IgnitionDispatch, WatchdogStopCannotReleaseNewBenchOwner) {
 	EXPECT_FALSE(pulses[1].stillActive);
 	dispatchIdle();
 }
+
+TEST(IgnitionDispatch, MappingChangeRetiresBenchOwnerBeforePinReuse) {
+	for (int elapsed : {0, 10, 1000}) {
+		SCOPED_TRACE(elapsed);
+		EngineTestHelper eth(engine_type_e::TEST_ENGINE);
+		dispatchSetup();
+		auto& pin = enginePins.coils[1];
+		pin.initPin("bench old", Gpio::A6);
+		ASSERT_TRUE(pin.isInitialized());
+		ASSERT_TRUE(FlashInterlock::requestBench());
+		const auto now = getTimeNowNt();
+		if (elapsed) {
+			EXPECT_TRUE(FlashInterlock::pulse(&pin, now + US2NT(50), now + US2NT(3050)));
+			eth.moveTimeForwardAndInvokeEventsUs(elapsed);
+		}
+		EXPECT_EQ(elapsed > 50, pin.getLogicValue());
+		engineConfiguration->ignitionPins[1] = Gpio::A7;
+		enginePins.unregisterPins();
+		EXPECT_FALSE(pin.isInitialized());
+		EXPECT_FALSE(pin.getLogicValue());
+		EXPECT_FALSE(FlashInterlock::busy());
+		pin.initPin("bench new", Gpio::A7);
+		eth.moveTimeForwardAndInvokeEventsUs(100);
+		// Neither a queued HIGH nor the old worker's next iteration
+		// may follow an OutputPin object to its new physical pad.
+		EXPECT_FALSE(pin.getLogicValue());
+		EXPECT_FALSE(FlashInterlock::pulse(&pin, now + US2NT(1200), now + US2NT(4000)));
+		FlashInterlock::finishBench();
+		eth.moveTimeForwardAndInvokeEventsUs(6000);
+		EXPECT_FALSE(pin.getLogicValue());
+		EXPECT_FALSE(FlashInterlock::busy());
+		pin.deInit();
+		dispatchIdle();
+	}
+}
+
+TEST(IgnitionDispatch, UnrelatedRemapPreservesOwnedBenchRelease) {
+	EngineTestHelper eth(engine_type_e::TEST_ENGINE);
+	dispatchSetup();
+	auto& pin = enginePins.coils[1];
+	pin.initPin("bench retained", Gpio::A6);
+	engineConfiguration->ignitionPins[1] = Gpio::A6;
+	engineConfiguration->ignitionPinMode = OM_DEFAULT;
+	enginePins.coils[2].initPin("bench other", Gpio::A7);
+	engineConfiguration->ignitionPins[2] = Gpio::Unassigned;
+	ASSERT_TRUE(FlashInterlock::requestBench());
+	const auto now = getTimeNowNt();
+	EXPECT_TRUE(FlashInterlock::pulse(&pin, now + US2NT(50), now + US2NT(3050)));
+	eth.moveTimeForwardAndInvokeEventsUs(1000);
+	enginePins.unregisterPins();
+	EXPECT_TRUE(pin.getLogicValue());
+	EXPECT_TRUE(FlashInterlock::busy());
+	eth.moveTimeForwardAndInvokeEventsUs(3000);
+	EXPECT_FALSE(pin.getLogicValue());
+	EXPECT_FALSE(FlashInterlock::busy());
+	FlashInterlock::finishBench();
+	pin.deInit();
+	dispatchIdle();
+}

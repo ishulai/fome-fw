@@ -69,6 +69,20 @@ public:
 		}
 	}
 
+	// Called under the GPIO lock before a mapping changes. The worker
+	// may still be asleep or waiting to schedule its first pulse. Cancel
+	// all further starts, but preserve a different energized pin's LOW.
+	static void retireBenchPin(OutputPin& pin) {
+		benchPending = false;
+		if (benchHigh && benchPin == &pin) {
+			pin.setValue(false);
+			benchHigh = false;
+		}
+		if (!benchHigh) {
+			benchPin = nullptr;
+		}
+	}
+
 	static bool pulse(OutputPin* pin, efitick_t start, efitick_t end) {
 		chibios_rt::CriticalSectionLocker lock;
 		if (!benchPending || busy() || benchPin || !pin || hasFirmwareError() || start >= end ||
