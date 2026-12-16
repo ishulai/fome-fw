@@ -1,5 +1,21 @@
 # Regression checks
 
+## Ignition scheduling safety limitation
+
+**V3.1 is an experimental source milestone for offline evaluation only. Do not flash this revision or run an engine with it.** The tagged source predates this notice. The same limitation applies to the integration branch until a correction has been verified. Changing traction control mode does not correct the ignition scheduler.
+
+The scheduler can retain a previously planned coil charge time while recalculating the spark time. If both events fall within the same trigger tooth, the new release deadline can precede the pending charge. The release runs first and the charge can still run afterward. On this path the queued-event backup does not cover the late charge. The coil may remain energized beyond its intended dwell.
+
+An offline replay reproduced this ordering. A reported dwell ratio can include elapsed time from an earlier event. It cannot establish the duration of coil current or prove that damage occurred. Neither the offline traction control tests nor a successful firmware build establish ignition safety.
+
+### Outstanding validation
+
+- Verify a scheduling correction with the actual scheduler. Every accepted charge must have a bounded release on the correct physical output. An early release, cancellation or stale callback must never leave a later charge pending.
+- On an isolated, instrumented bench, measure output edges and current with a protected test load. Check cranking and speed transitions, timing recalculation, coincident deadlines, loss and recovery of synchronization, ignition cuts, shared outputs and backup timeouts. Confirm the maximum on-time and the safe output state after each case.
+- Verify target timing and stack headroom under load, sensor freshness, CAN and wideband behavior, and configuration persistence and recovery after interrupted writes. Independently review the calibration and qualify traction control inhibition, requalification and actual intervention before any vehicle trials.
+
+This notice changes documentation only. Physical qualification remains open.
+
 ## Air and torque inputs
 
 Run the throttle model and airmass dispatcher suites. Exercise nonfinite values, negative inputs, valid zero and recovery to normal flow. Invalid demand must park the dispatcher and reset its trim.

@@ -1,3 +1,6 @@
+> [!WARNING]
+> **Experimental fork. Do not install or run this firmware on an engine.** The V3.1 offline milestone has a known [ignition scheduling risk](docs/traction-control/validation.md#ignition-scheduling-safety-limitation). A coil charge can outlive its scheduled release. The upstream badges below do not qualify this fork.
+
 <div align="center">
 
 <b>GPL open-source ECU</b>

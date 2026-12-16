@@ -1,5 +1,8 @@
 # Traction control in TunerStudio
 
+> [!WARNING]
+> **Offline evaluation only.** Shadow and Disabled modes do not protect against the [ignition scheduling limitation](docs/traction-control/validation.md#ignition-scheduling-safety-limitation). Do not use this build to run an engine.
+
 Open **Torque model > Traction control > Operating mode**. Use the INI built with this firmware. The previous **Enable** checkbox is ignored.
 
 | Selected mode | Behavior after Burn and on each restart |
