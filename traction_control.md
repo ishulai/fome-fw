@@ -38,3 +38,11 @@ Wheel qualification requires at least five distinct good frames spanning 100 ms 
 This INI omits automatic TPS, pedal and ETB calibration transfers and their buttons. Use the manual fields and verify the synchronized endpoints. Those transfers could overwrite valid values when a blank project initialized. The mode and live indicators never write constants from output channels.
 
 This implementation has offline validation only. Physical driver inputs, controller qualification, timing, stack margins and controlled intervention remain separate work.
+
+## Engineering notes
+
+- [Controller design](docs/traction-control/architecture.md)
+- [Telemetry](docs/traction-control/telemetry.md)
+- [Compatibility](docs/traction-control/compatibility.md)
+- [Building for offline checks](docs/traction-control/builds.md)
+- [Validation](docs/traction-control/validation.md)

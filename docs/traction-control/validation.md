@@ -19,3 +19,9 @@ Require no consumed deficit increase on fault, zero at expiry and no release cre
 ## Operating modes
 
 Run TcV3 and TcV31 with the active-capable host profile. Check startup, invalid calibration, unburned edits, superseded saves, an apply without persistence and a save without application. Verify revocation at consumption and independent requalification of wheels and brake. On the target, distinguish an acknowledged Burn from successful storage. Use isolated offline fixtures for interrupted-copy and fallback tests.
+
+## Comparing results
+
+Pair each [build](builds.md) with its own INI. Compare the generated page structure, live channel order, logging fields, record version and page length. The working page spans 28,304 bytes. The operating mode occupies byte 28,298. Check the selected and effective modes separately and compare the actual intervention flag with actuator consumption.
+
+Use synthetic inputs. Retain raw measurements and any controller-specific evidence separately. Host tests and static stack estimates do not qualify target scheduling, stack headroom under load, wiring, flash behavior under power loss or vehicle dynamics. Offline acceptance does not authorize installation.
