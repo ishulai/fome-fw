@@ -4030,11 +4030,17 @@ TEST(FlashInterlock, ExclusiveWithSparkBenchIncludingCancellation) {
 	{
 		FlashInterlock writer(true);
 		ASSERT_TRUE(writer);
+		EXPECT_TRUE(FlashInterlock::readyToErase());
+		engine->triggerCentral.isSpinningJustForWatchdog = true;
+		EXPECT_FALSE(FlashInterlock::readyToErase());
+		EXPECT_TRUE(FlashInterlock::busy());
+		engine->triggerCentral.isSpinningJustForWatchdog = false;
 		EXPECT_FALSE(FlashInterlock(true));
 		EXPECT_FALSE(FlashInterlock::requestBench());
 		EXPECT_TRUE(FlashInterlock::busy());
 	}
 	EXPECT_FALSE(FlashInterlock::busy());
+	EXPECT_FALSE(FlashInterlock::readyToErase());
 	ASSERT_TRUE(FlashInterlock::requestBench());
 	EXPECT_FALSE(FlashInterlock(true));
 	const auto now = getTimeNowNt();
@@ -4042,10 +4048,15 @@ TEST(FlashInterlock, ExclusiveWithSparkBenchIncludingCancellation) {
 	eth.moveTimeForwardAndInvokeEventsUs(100);
 	EXPECT_TRUE(pin.getLogicValue());
 	FlashInterlock::finishBench();
+	EXPECT_TRUE(FlashInterlock::drivingBenchCoil());
 	EXPECT_TRUE(FlashInterlock::busy());
 	EXPECT_FALSE(FlashInterlock(true));
-	eth.moveTimeForwardAndInvokeEventsUs(3000);
+	advanceTimeUs(3000);
+	EXPECT_FALSE(FlashInterlock::drivingBenchCoil());
+	EXPECT_TRUE(FlashInterlock::busy());
+	eth.executeActions();
 	EXPECT_FALSE(pin.getLogicValue());
+	EXPECT_FALSE(FlashInterlock::drivingBenchCoil());
 	EXPECT_FALSE(FlashInterlock::busy());
 	EXPECT_TRUE(FlashInterlock(true));
 }

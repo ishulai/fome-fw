@@ -37,7 +37,19 @@ public:
 		return writing || benchHigh;
 	}
 
+	// An external starter may move after admission. Recheck just before
+	// each erase, especially before risking the still-valid backup.
+	static bool readyToErase() {
+		chibios_rt::CriticalSectionLocker lock;
+		return writing && !benchPending && !benchPin && quiescent();
+	}
+
 #if EFI_ENGINE_CONTROL
+	static bool drivingBenchCoil() {
+		// A late or missing LOW must never suppress the idle watchdog.
+		return benchHigh && getTimeNowNt() < benchDeadline;
+	}
+
 	static bool requestBench() {
 		chibios_rt::CriticalSectionLocker lock;
 		if (busy() || benchPending || benchPin || hasFirmwareError() || !quiescent()) {

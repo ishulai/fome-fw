@@ -129,6 +129,9 @@ struct InternalFlash {
 	}
 
 	bool write(flashaddr_t address, const Record& record) {
+		if (!allowFlashWhileRunning() && !FlashInterlock::readyToErase()) {
+			return false;
+		}
 		error = intFlashErase(address, sizeof(record));
 		if (error == FLASH_RETURN_SUCCESS) {
 			error = intFlashWrite(address, reinterpret_cast<const char*>(&record), sizeof(record));

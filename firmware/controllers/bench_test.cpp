@@ -54,6 +54,13 @@ static bool benchWorkerBusy = false;
 
 bool isRunningBenchTest() {
 	chibios_rt::CriticalSectionLocker lock;
+	// The idle watchdog must not shorten an owned pulse purely because
+	// cancellation or a delayed timer separated it from the worker.
+	return isRunningBench || FlashInterlock::drivingBenchCoil();
+}
+
+static bool benchMayContinue() {
+	chibios_rt::CriticalSectionLocker lock;
 	return isRunningBench;
 }
 
@@ -98,7 +105,7 @@ static void runBench(const BenchParams& params) {
 	efiPrintf("Running bench: ON_TIME=%d us OFF_TIME=%d us Counter=%d", onTimeUs, offTimeUs, params.Count);
 	efiPrintf("output on %s", hwPortname(params.Pin->m_brainPin));
 
-	for (size_t i = 0; isRunningBenchTest() && i < params.Count; i++) {
+	for (size_t i = 0; benchMayContinue() && i < params.Count; i++) {
 		engine->outputChannels.testBenchIter = i;
 		efitick_t nowNt = getTimeNowNt();
 		// start in a short time so the scheduler can precisely schedule the start event
