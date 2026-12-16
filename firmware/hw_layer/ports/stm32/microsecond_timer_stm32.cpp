@@ -19,12 +19,29 @@
 
 #include "port_microsecond_timer.h"
 
-void portSetHardwareSchedulerTimer(efitick_t nowNt, efitick_t setTimeNt) {
-	// This implementation doesn't need the current time, only the target time
-	UNUSED(nowNt);
+// The timer and nowNt share a clock. Unsigned elapsed ticks handle wrap
+// since the scheduling horizon and arm operation are shorter than one lap.
+static constexpr bool compareDue(efitick_t nowNt, efitick_t setTimeNt, uint32_t counter) {
+	const uint32_t elapsed = counter - static_cast<uint32_t>(nowNt);
+	return elapsed >= static_cast<uint32_t>(setTimeNt - nowNt);
+}
 
+static_assert(!compareDue(0xfffffffcLL, 0x100000004LL, 0xffffffff));
+static_assert(!compareDue(0xfffffffcLL, 0x100000004LL, 3));
+static_assert(compareDue(0xfffffffcLL, 0x100000004LL, 4));
+static_assert(compareDue(0xfffffffcLL, 0x100000004LL, 5));
+
+void portSetHardwareSchedulerTimer(efitick_t nowNt, efitick_t setTimeNt) {
 	pwm_lld_enable_channel(&SCHEDULER_PWM_DEVICE, 0, setTimeNt);
 	pwmEnableChannelNotificationI(&SCHEDULER_PWM_DEVICE, 0);
+
+	// The compare can pass before the CCR write, or ChibiOS can clear an
+	// already latched match while enabling CC1IE. Recheck after both writes.
+	if (compareDue(nowNt, setTimeNt, SCHEDULER_TIMER_DEVICE->CNT)) {
+		// The driver dispatches on CC1IF. Reassert it under the scheduler
+		// lock, coalescing with any pending match instead of calling inline.
+		SCHEDULER_TIMER_DEVICE->EGR = STM32_TIM_EGR_CC1G;
+	}
 }
 
 static void hwTimerCallback(PWMDriver*) {
