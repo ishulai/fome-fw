@@ -83,6 +83,13 @@ public:
 	static SensorResult getRate(SensorType type);
 
 	/*
+	 * When the specified sensor's current reading was taken, for a consumer that needs its own, tighter freshness
+	 * limit than the sensor's timeout. unexpected when the reading is invalid, or the sensor doesn't keep a
+	 * timestamp. A mocked reading counts as taken now.
+	 */
+	static expected<efitick_t> getLastUpdate(SensorType type);
+
+	/*
 	 * Get a reading from the specified sensor, or zero if unavailable.
 	 */
 	static float getOrZero(SensorType type) {
@@ -152,6 +159,11 @@ public:
 
 	// Rate of change of this sensor's reading, per second. Sensors that track it override this.
 	virtual SensorResult getRate() const {
+		return unexpected;
+	}
+
+	// When the current reading was taken, for sensors that keep that. See Sensor::getLastUpdate(SensorType).
+	virtual expected<efitick_t> getLastUpdate() const {
 		return unexpected;
 	}
 

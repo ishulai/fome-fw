@@ -81,6 +81,15 @@ public:
 		onNewValue(value, timestamp);
 	}
 
+	expected<efitick_t> getLastUpdate() const override {
+		// Only a valid reading has a timestamp (setValidValue() set both)
+		if (!m_result) {
+			return unexpected;
+		}
+
+		return m_lastUpdate;
+	}
+
 	void showInfo(const char*) const override {}
 
 	virtual void setTimeout(int timeoutMs) {

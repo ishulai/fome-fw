@@ -64,6 +64,22 @@ public:
 		return UnexpectedCode::Configuration;
 	}
 
+	expected<efitick_t> getLastUpdate() const {
+		if (m_useMock) {
+			// A mock is a live value
+			if (!m_valid) {
+				return unexpected;
+			}
+			return getTimeNowNt();
+		}
+
+		if (const Sensor* s = m_sensor) {
+			return s->getLastUpdate();
+		}
+
+		return unexpected;
+	}
+
 	SensorResult get() const {
 		// Check if mock
 		if (m_useMock) {
@@ -246,6 +262,16 @@ void Sensor::unregister() {
 	}
 
 	return entry->getRate();
+}
+
+/*static*/ expected<efitick_t> Sensor::getLastUpdate(SensorType type) {
+	const auto entry = getEntryForType(type);
+
+	if (!entry) {
+		return unexpected;
+	}
+
+	return entry->getLastUpdate();
 }
 
 /*static*/ float Sensor::getRaw(SensorType type) {
