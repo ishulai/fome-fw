@@ -37,6 +37,7 @@ or
 ### Added
  - Enable EFI_PRESERVE_RESIDENT_BOOT to keep the resident bootloader, boot address and startup brownout setting unchanged.
  - Support two-byte internal wideband status on CAN2 with EFI_WIDEBAND_LEGACY_STATUS_CAN2.
+ - Log maximum fast callback duration, start interval and the MainLoop stack fill margin.
 
 ### Fixed
  - Mark the shared BusFault entry as a Thumb function on Cortex-M7.

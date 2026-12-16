@@ -257,6 +257,7 @@ public:
 
 	TractionController tractionController;
 	TcSession tcSession;
+	efitick_t lastFastStart = 0;
 
 #if EFI_ANTILAG_SYSTEM
 	AntilagSystemBase antilagController;

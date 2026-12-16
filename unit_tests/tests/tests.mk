@@ -117,6 +117,7 @@ TESTS_SRC_CPP = \
 	tests/test_limp.cpp \
 	tests/test_can_rx.cpp \
 	tests/test_can_mk60e5.cpp \
+	tests/test_traction_control_faults.cpp \
 	tests/test_can_serial.cpp \
 	tests/test_can_wideband.cpp \
 	tests/test_hellen_board_id.cpp \

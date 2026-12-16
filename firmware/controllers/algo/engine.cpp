@@ -454,11 +454,20 @@ injection_mode_e getCurrentInjectionMode() {
  * so that trigger event handler/IO scheduler tasks are faster.
  */
 void Engine::periodicFastCallback() {
+	const auto start = getTimeNowNt();
+	if (lastFastStart && start >= lastFastStart) {
+		tractionController.fastGapUs = std::max<uint16_t>(tractionController.fastGapUs,
+				std::min<int64_t>(65535, NT2US(start - lastFastStart)));
+	}
+	lastFastStart = start;
 	ScopePerf pc(PE::EnginePeriodicFastCallback);
 
 	engineState.periodicFastCallback();
 
 	engineModules.apply_all([](auto& m) { m.onFastCallback(); });
+	tractionController.fastPasses++;
+	tractionController.fastMaxUs = std::max<uint16_t>(tractionController.fastMaxUs,
+			std::min<int64_t>(65535, NT2US(getTimeNowNt() - start)));
 }
 
 EngineRotationState* getEngineRotationState() {

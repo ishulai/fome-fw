@@ -1,5 +1,13 @@
 #pragma once
 
+inline uint16_t countStackFill(const uint8_t* base, uint16_t size, uint8_t pattern) {
+	uint16_t untouched = 0;
+	while (untouched < size && base[untouched] == pattern) {
+		untouched++;
+	}
+	return untouched;
+}
+
 class TcSession {
 public:
 	enum class Stop : uint8_t { Reset, Operator, Config, Source, Profile, Latch, Sync, Overlap };

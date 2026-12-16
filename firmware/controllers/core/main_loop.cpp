@@ -10,7 +10,9 @@
 
 #define MAIN_LOOP_RATE 1000
 
-class MainLoop final : PeriodicController<1024> {
+static constexpr size_t mainStackBytes = 2048;
+
+class MainLoop final : PeriodicController<mainStackBytes> {
 public:
 	MainLoop();
 	void PeriodicTask(efitick_t nowNt) override;
@@ -86,6 +88,11 @@ void MainLoop::PeriodicTask(efitick_t nowNt) {
 
 	if (p & SLOW_CALLBACK_RATE) {
 		doPeriodicSlowCallback();
+#if CH_DBG_FILL_THREADS
+		// Scan only the owned stack, never past its requested size or on an IRQ.
+		auto base = reinterpret_cast<const uint8_t*>(chThdGetSelfX()->wabase) + PORT_GUARD_PAGE_SIZE;
+		engine->tractionController.mainStackFree = countStackFill(base, mainStackBytes, CH_DBG_STACK_FILL_VALUE);
+#endif
 	}
 
 	if (p & FAST_CALLBACK_RATE) {
