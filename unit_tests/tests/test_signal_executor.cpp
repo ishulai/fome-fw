@@ -211,3 +211,16 @@ TEST_F(EventQueueRemoveTest, removeNotPresent) {
 	ASSERT_EQ(&s3, dut.getElementAtIndexForUnitText(2));
 	ASSERT_EQ(nullptr, dut.getElementAtIndexForUnitText(3));
 }
+
+TEST(EventQueue, embeddedNodesRespectMemberAlignment) {
+	struct Slot {
+		uint32_t prefix;
+		scheduling_s nodes[2];
+	};
+
+	alignas(efitick_t) Slot slot{};
+	for (auto& node : slot.nodes) {
+		EXPECT_EQ(reinterpret_cast<uintptr_t>(&node.momentX) % alignof(efitick_t), 0u);
+		EXPECT_EQ(reinterpret_cast<uintptr_t>(&node.action) % alignof(action_s), 0u);
+	}
+}

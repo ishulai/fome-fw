@@ -63,7 +63,6 @@ private:
  * This structure holds information about an event scheduled in the future: when to execute what callback with what
  * parameters
  */
-#pragma pack(push, 4)
 struct scheduling_s {
 #if EFI_SIGNAL_EXECUTOR_SLEEP
 	virtual_timer_t timer;
@@ -77,7 +76,10 @@ struct scheduling_s {
 
 	action_s action;
 };
-#pragma pack(pop)
+
+// Nodes can be embedded or pooled. Both members are used through their native types.
+static_assert(alignof(scheduling_s) >= alignof(efitick_t));
+static_assert(alignof(scheduling_s) >= alignof(action_s));
 
 // One action and when to run it, for Scheduler::scheduleTogether
 struct TimedAction {
