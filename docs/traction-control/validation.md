@@ -9,3 +9,9 @@ Compare fuel pulse widths with the same valid cylinder mass and with a missing o
 ## Retard calibration
 
 Use the TorqueReduction tests. A zero request must return zero even with a positive first cell. Require increasing request bins and nondecreasing retard values. Exercise a plateau and an invalid live edit. A new request is required after rejection.
+
+## Timing and interrupted callbacks
+
+Run TcFaults, TcStabilize, TcFinal, TcFinal2, TcFinal3, TcAdjudicated, TcContract, TcCanBus, TcShadow and TcActive. The fixtures build synthetic CAN frames and advance the host clock. Exercise both production and consumption orders, overwrite a fault with a fresh frame, pause callbacks through the deadline and change sources while a request is pending.
+
+Require no consumed deficit increase on fault, zero at expiry and no release credit in a new generation. Vary gross demand during the fault. Check that an independent limit cannot mask a traction request and later expose it again. Compare fuel, throttle, timing and boost in passive states, including a positive hypothetical request.

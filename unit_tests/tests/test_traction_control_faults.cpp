@@ -1474,6 +1474,10 @@ void stWheels(float front, float rear, int invalidMask = 0) {
 	processCanRxVss(wheelFrame(front, front, rear, rear, invalidMask), getTimeNowNt());
 }
 
+void stBrake(int combined) {
+	processCanRxVss(brakeFrame(combined), getTimeNowNt());
+}
+
 // A receive thread that stopped (was preempted) after writing one wheel's sensor
 void stWriteSensor(SensorType type, float kph) {
 	auto sensor = Sensor::getSensorOfType(type);
@@ -1486,6 +1490,20 @@ void stFullBite(Rig& rig) {
 	rig.settle();
 	rig.bite(65, 800);
 	ASSERT_FLOAT_EQ(100, rig.request());
+}
+
+// The rig's retard for a request (its curve's bins are rounded to 0.01, so not exactly 15 deg * request)
+float stRetard(float request) {
+	return engine->torqueReductionController.getReduction(std::clamp(request, 0.0f, 1.0f)).retardDeg;
+}
+
+int firstBite(const Rig& rig, int fromMs) {
+	for (auto& k : rig.ticks) {
+		if (k.t >= fromMs && k.request > 0) {
+			return k.t;
+		}
+	}
+	return -1;
 }
 
 } // namespace
@@ -1522,6 +1540,1424 @@ TEST(TcStabilize, F1_NoSlipFromAPartlyPublishedFrame) {
 				EXPECT_FLOAT_EQ(engine->tractionController.getSlip().Value.referenceSpeed, 40);
 			}
 		}
+	}
+}
+
+// F1: the wheel sensors themselves still update one at a time, as before, for every other consumer
+TEST(TcStabilize, F1_OtherConsumersStillSeeEachSensor) {
+	EngineTestHelper eth(engine_type_e::TEST_ENGINE);
+	Rig rig;
+	rig.settle();
+	stWriteSensor(SensorType::WheelSpeedLF, 40);
+	EXPECT_FLOAT_EQ(Sensor::get(SensorType::WheelSpeedLF).Value, 40);
+	EXPECT_FLOAT_EQ(Sensor::get(SensorType::WheelSpeedRF).Value, 50);
+}
+
+// F2: a wheel flagged invalid between two checks is a fault, even when a good frame follows before TC looks
+TEST(TcStabilize, F2_InvalidBetweenChecksIsAFault) {
+	EngineTestHelper eth(engine_type_e::TEST_ENGINE);
+	Rig rig;
+	rig.settle();
+	rig.bite(40, 400);
+	ASSERT_GT(rig.request(), 50);
+	ASSERT_EQ(engine->tractionController.tcFaultCount, 0);
+
+	// Between two ticks: a frame with LR invalid, then a good one
+	while (rig.now() % kTickMs != 1) {
+		rig.ms();
+	}
+	stWheels(50, 70, 0b0100);
+	stWheels(50, 70);
+	rig.run(kTickMs);
+	EXPECT_EQ(rig.last().state, State::FaultRecovery);
+	EXPECT_EQ(rig.last().reason, Reason::WheelInvalid);
+	EXPECT_EQ(engine->tractionController.tcFaultCount, 1);
+}
+
+// F2: a wheel fault while the torque model rejects its air sample (D11, TC not run) is still seen afterwards, in
+// either order: TC requalifies before acting
+TEST(TcStabilize, F2_WheelFaultDuringD11RejectionRequalifies) {
+	for (bool wheelFirst : {false, true}) {
+		EngineTestHelper eth(engine_type_e::TEST_ENGINE);
+		Rig rig;
+		stFullBite(rig);
+		if (wheelFirst) {
+			stWheels(50, 82.5, 1);
+			engine->fuelComputer.invalidAirSample = true;
+		} else {
+			engine->fuelComputer.invalidAirSample = true;
+			EXPECT_EQ(stProduce(), 0);
+			stWheels(50, 82.5, 1);
+		}
+		EXPECT_EQ(stProduce(), 0);
+		advanceTimeUs(4000);
+		engine->fuelComputer.invalidAirSample = false;
+
+		// Good frames from here on, still slipping
+		int back = rig.now();
+		rig.run(400);
+		int bite = firstBite(rig, back);
+		ASSERT_GE(bite, 0) << wheelFirst;
+		EXPECT_GE(bite, back + TractionController::kQualifyMs) << wheelFirst;
+	}
+}
+
+// F2: two frames too far apart for TC are a fault, even when no check happened while the gap was open. Exactly at
+// the limit counts, in either order of frame and check.
+TEST(TcStabilize, F2_GapBetweenTwoChecks) {
+	struct Case {
+		int gapUs;
+		bool checkFirst;
+		bool fault;
+	};
+	for (auto c :
+		 {Case{99000, false, false},
+		  Case{99999, false, false},
+		  Case{100000, false, true},
+		  Case{100000, true, true},
+		  Case{101000, false, true},
+		  Case{102000, false, true}}) {
+		EngineTestHelper eth(engine_type_e::TEST_ENGINE);
+		Rig rig;
+		rig.settle();
+		rig.bite(10, 300);
+		ASSERT_EQ(rig.last().state, State::Intervening);
+		rig.sendWheels = false;
+
+		// The last frame, a check just before it turns stale, then the next frame and a check right after it
+		stWheels(50, 55);
+		advanceTimeUs(c.gapUs - 1);
+		stProduce();
+		advanceTimeUs(1);
+		if (c.checkFirst) {
+			stProduce();
+		}
+		stWheels(50, 55);
+		advanceTimeUs(1);
+		stProduce();
+		auto state = engine->tractionController.getState();
+		EXPECT_EQ(state != State::Intervening, c.fault) << c.gapUs << " " << c.checkFirst;
+		EXPECT_EQ(engine->tractionController.tcFaultCount, c.fault ? 1 : 0) << c.gapUs;
+	}
+}
+
+// F2/F5: no wheel rate across a fault or a gap. TC's slip rate (the derivative term) starts again only from two
+// frames after it, 50 ms apart; the shared sensors' own rates are unchanged (they still span up to 500 ms).
+TEST(TcStabilize, F2_NoRateAcrossAFaultOrGap) {
+	for (bool gap : {false, true}) {
+		EngineTestHelper eth(engine_type_e::TEST_ENGINE);
+		Rig rig;
+		rig.settle();
+		rig.sendWheels = false;
+		auto& tc = engine->tractionController;
+		// Rear speeding up, rates known
+		float rear = 50;
+		for (int i = 0; i < 10; i++) {
+			stWheels(50, rear += 2);
+			stProduce();
+			advanceTimeUs(20000);
+		}
+		ASSERT_TRUE(tc.getSlip().Value.slipSpeedRate.Valid);
+
+		if (gap) {
+			advanceTimeUs(90000);
+		} else {
+			stWheels(50, rear, 0b0001);
+			stProduce();
+			advanceTimeUs(20000);
+		}
+		// After a gap, the frame that ends it is the fault, so the first usable one is the next
+		int firstRate = gap ? 80 : 60;
+		for (int t = 0; t <= 80; t += 20) {
+			stWheels(50, rear += 2);
+			stProduce();
+			EXPECT_EQ(tc.getSlip().Value.slipSpeedRate.Valid, t >= firstRate) << gap << " " << t;
+			advanceTimeUs(20000);
+		}
+		EXPECT_TRUE(Sensor::getRate(SensorType::WheelSpeedLR).Valid) << "shared sensor rate";
+	}
+}
+
+// F3: the actuator itself holds TC's part of a fault release to the deadline, whenever it runs. A consumer that
+// resumes after a stall never applies more than the release would have left by then, and nothing once it's over.
+TEST(TcStabilize, F3_ConsumerHonoursTheDeadlineAfterAStall) {
+	for (int stallMs : {4, 100, 196, 199, 200, 201, 240, 510}) {
+		EngineTestHelper eth(engine_type_e::TEST_ENGINE);
+		Rig rig;
+		stFullBite(rig);
+		stWheels(50, 82.5, 1);
+		ASSERT_EQ(stProduce(), 100);
+		ASSERT_EQ(engine->tractionController.getState(), State::FaultRecovery);
+
+		advanceTimeUs(stallMs * 1000);
+		float applied = stConsume();
+		float left = stRetard(1 - stallMs / (float)kR);
+		EXPECT_LE(applied, left + 1e-3) << stallMs;
+		if (stallMs >= 200) {
+			EXPECT_EQ(applied, 0) << stallMs;
+		}
+		// And the producer, when it runs again, has nothing left either
+		if (stallMs >= 200) {
+			EXPECT_EQ(stProduce(), 0) << stallMs;
+			EXPECT_EQ(stConsume(), 0) << stallMs;
+		}
+	}
+}
+
+// F3: the producer stalls instead (the consumer keeps running): the pending command decays to zero by the deadline
+TEST(TcStabilize, F3_ProducerStallDuringRelease) {
+	EngineTestHelper eth(engine_type_e::TEST_ENGINE);
+	Rig rig;
+	stFullBite(rig);
+	stWheels(50, 82.5, 1);
+	ASSERT_EQ(stProduce(), 100);
+	float previous = 15;
+	for (int t = kTickMs; t <= 240; t += kTickMs) {
+		advanceTimeUs(kTickMs * 1000);
+		float applied = stConsume();
+		EXPECT_LE(applied, previous + 1e-4) << t;
+		EXPECT_LE(applied, stRetard(1 - t / (float)kR) + 1e-3) << t;
+		previous = applied;
+	}
+	EXPECT_EQ(previous, 0);
+}
+
+// F3: no fault at all, the producer stalls during an intervention: the pending command lasts only as long as the
+// wheel speeds it came from could, then is released by the same deadline
+TEST(TcStabilize, F3_ProducerStallDuringIntervention) {
+	EngineTestHelper eth(engine_type_e::TEST_ENGINE);
+	Rig rig;
+	stFullBite(rig);
+	stWheels(50, 82.5);
+	ASSERT_EQ(stProduce(), 100);
+	for (int t = kTickMs; t <= 320; t += kTickMs) {
+		advanceTimeUs(kTickMs * 1000);
+		float applied = stConsume();
+		if (t < kT) {
+			EXPECT_FLOAT_EQ(applied, 15) << t;
+		}
+		EXPECT_LE(applied, stRetard(1 - (t - kT) / (float)kR) + 1e-3) << t;
+		if (t >= kT + kR) {
+			EXPECT_EQ(applied, 0) << t;
+		}
+	}
+}
+
+// F3: the first check after the wheel speeds went silent comes late, after their own 500 ms timeout too (brake
+// status still fresh and released): the release that began when they turned stale is over, nothing is applied
+TEST(TcStabilize, F3_LateFirstCheckAfterTheGlobalTimeout) {
+	EngineTestHelper eth(engine_type_e::TEST_ENGINE);
+	Rig rig;
+	stFullBite(rig);
+	stWheels(50, 82.5);
+	advanceTimeUs(510000);
+	ASSERT_FALSE(Sensor::get(SensorType::WheelSpeedLR).Valid);
+	EXPECT_EQ(stProduce(), 0);
+	EXPECT_NE(engine->tractionController.getState(), State::FaultRecovery);
+	EXPECT_EQ(stConsume(), 0);
+}
+
+// F3: a fault arrives after a larger request was worked out but before it's used: the increase is never applied,
+// and the release starts from what was actually applied
+TEST(TcStabilize, F3_FaultBeforeAPendingIncreaseIsUsed) {
+	EngineTestHelper eth(engine_type_e::TEST_ENGINE);
+	Rig rig;
+	rig.settle();
+	rig.bite(10, 300);
+	ASSERT_EQ(rig.last().state, State::Intervening);
+	float applied = rig.last().retard;
+
+	stWheels(50, 75);
+	float pending = stProduce();
+	ASSERT_GT(pending, rig.request());
+	advanceTimeUs(1000);
+	stWheels(50, 75, 0b1000);
+	advanceTimeUs(3000);
+	EXPECT_LE(stConsume(), applied + 1e-4);
+	EXPECT_LE(stProduce(), rig.request() + 0.5f);
+}
+
+// F6: the fault release follows time, not callbacks. However far apart the callbacks are, each step is what the
+// 200 ms envelope allows over that interval (0.5 points per ms of a full cut, plus the 0.5 point log resolution),
+// nothing ever rises, and nothing is left at the deadline. With the nominal 4 ms tick (and up to 10 ms) that's
+// within A4's 5 points per tick; beyond that, holding A4 would mean missing the deadline, and the deadline wins.
+TEST(TcStabilize, F6_ReleaseFollowsTimeAtAnyCallbackInterval) {
+	for (int dt : {2, 4, 8, 10, 12, 16, 20, 50}) {
+		EngineTestHelper eth(engine_type_e::TEST_ENGINE);
+		Rig rig;
+		stFullBite(rig);
+		stWheels(50, 82.5, 1);
+		float previous = stProduce();
+		ASSERT_EQ(previous, 100);
+		for (int t = dt; t <= 260; t += dt) {
+			advanceTimeUs(dt * 1000);
+			float applied = stConsume();
+			float next = stProduce();
+			EXPECT_LE(next, previous) << dt << " " << t;
+			EXPECT_LE(previous - next, 0.5f * dt + 0.5f) << dt << " " << t;
+			if (dt <= 10) {
+				EXPECT_LE(previous - next, 5) << "A4 at " << dt << " ms";
+			}
+			if (t >= kR) {
+				EXPECT_EQ(next, 0) << dt << " " << t;
+				EXPECT_EQ(applied, 0) << dt << " " << t;
+			}
+			previous = next;
+		}
+	}
+}
+
+// F4: after the CAN brake status wasn't a released brake, released frames must cover kQualifyMs with nothing else in
+// between. On, in the middle of that, starts it over.
+TEST(TcStabilize, F4_BrakeReleaseNeedsContinuousOff) {
+	EngineTestHelper eth(engine_type_e::TEST_ENGINE);
+	Rig rig;
+	rig.settle();
+	rig.brakeState = 2;
+	rig.run(100);
+	int unknown = rig.now();
+	rig.slipPct = 40;
+	rig.brakeState = 0;
+	rig.run(40);
+	rig.brakeState = 1;
+	rig.run(80);
+	int released = rig.now();
+	rig.brakeState = 0;
+	rig.run(400);
+
+	EXPECT_EQ(rig.maxRequest(unknown, released + 7 + TractionController::kQualifyMs), 0);
+	int bite = firstBite(rig, unknown);
+	ASSERT_GE(bite, 0);
+	EXPECT_LE(bite, released + 7 + TractionController::kQualifyMs + 2 * kTickMs);
+}
+
+// F4: the same after a normal brake application: the brake has to be off for kQualifyMs before TC acts
+TEST(TcStabilize, F4_BrakeReleaseAfterBraking) {
+	EngineTestHelper eth(engine_type_e::TEST_ENGINE);
+	Rig rig;
+	rig.settle();
+	rig.brakeState = 1;
+	rig.run(200);
+	rig.slipPct = 40;
+	int released = rig.now();
+	rig.brakeState = 0;
+	rig.run(400);
+	int bite = firstBite(rig, released);
+	ASSERT_GE(bite, 0);
+	EXPECT_GE(bite, released + 7 + TractionController::kQualifyMs);
+}
+
+// F4: an invalid status between two checks, followed by a released one before TC looks, still starts it over
+TEST(TcStabilize, F4_InvalidBetweenChecksStartsOver) {
+	EngineTestHelper eth(engine_type_e::TEST_ENGINE);
+	Rig rig;
+	rig.settle();
+	rig.slipPct = 40;
+	rig.run(400);
+	ASSERT_GT(rig.request(), 0);
+
+	while (rig.now() % kTickMs != 1) {
+		rig.ms();
+	}
+	int at = rig.now();
+	stBrake(2);
+	stBrake(0);
+	rig.run(400);
+	EXPECT_EQ(rig.maxRequest(at + 1, at + TractionController::kQualifyMs), 0);
+	EXPECT_GT(rig.request(), 0);
+}
+
+// F4: one released frame, then silence: a retained status isn't a released brake held for kQualifyMs
+TEST(TcStabilize, F4_OneReleasedFrameThenSilence) {
+	EngineTestHelper eth(engine_type_e::TEST_ENGINE);
+	Rig rig;
+	rig.settle();
+	rig.brakeState = 2;
+	rig.run(100);
+	rig.sendBrake = false;
+	stBrake(0);
+	rig.slipPct = 40;
+	rig.run(600);
+	EXPECT_EQ(rig.maxRequest(0), 0);
+}
+
+// F4: a gap in the released frames longer than kWheelMaxAgeMs starts qualification over
+TEST(TcStabilize, F4_GapInReleasedFramesStartsOver) {
+	EngineTestHelper eth(engine_type_e::TEST_ENGINE);
+	Rig rig;
+	rig.settle();
+	rig.brakeState = 2;
+	rig.run(100);
+	rig.brakeState = 0;
+	rig.run(60);
+	rig.sendBrake = false;
+	rig.run(120);
+	int back = rig.now();
+	rig.sendBrake = true;
+	rig.slipPct = 40;
+	rig.run(400);
+	int bite = firstBite(rig, 0);
+	ASSERT_GE(bite, 0);
+	EXPECT_GE(bite, back + TractionController::kQualifyMs);
+}
+
+// F4: raw BrakeSwitch 3 (always on this car) with the combined BrakeApplied verdict: 0 permits, 1 and 2 don't, 3 (no
+// valid wheel pressure) doesn't either
+TEST(TcStabilize, F4_CombinedVerdictWithRawSwitchThree) {
+	for (int combined : {0, 1, 2, 3}) {
+		EngineTestHelper eth(engine_type_e::TEST_ENGINE);
+		Rig rig;
+		rig.sendBrake = false;
+		for (int t = 0; t < 1400; t++) {
+			if (t == 1000) {
+				rig.slipPct = 40;
+			}
+			if (t % 20 == 7) {
+				processCanRxVss(brakeFrame(combined, 3), getTimeNowNt());
+			}
+			rig.ms();
+		}
+		if (combined == 0) {
+			EXPECT_GT(rig.request(), 50);
+		} else {
+			EXPECT_EQ(rig.maxRequest(0), 0) << combined;
+		}
+	}
+}
+
+// F5: requalification needs frames whose first and last are kQualifyMs apart: a burst followed by silence never
+// requalifies, and at 20 ms frames that takes six frames, not five
+TEST(TcStabilize, F5_QualificationSpansTheTime) {
+	EngineTestHelper eth(engine_type_e::TEST_ENGINE);
+	Rig rig;
+	rig.settle();
+	rig.invalidMask = 0b0001;
+	rig.run(100);
+	rig.invalidMask = 0;
+	rig.sendWheels = false;
+	// Five frames 4 ms apart, then nothing until they're stale
+	for (int i = 0; i < 5; i++) {
+		stWheels(50, 70);
+		rig.run(4);
+	}
+	rig.run(120);
+	EXPECT_EQ(rig.maxRequest(0), 0);
+
+	rig.sendWheels = true;
+	rig.slipPct = 40;
+	int back = rig.now();
+	rig.run(400);
+	int bite = firstBite(rig, back);
+	ASSERT_GE(bite, 0);
+	EXPECT_GE(bite, back + TractionController::kQualifyMs);
+}
+
+// F5: a gear change while requalifying starts it over in the new gear
+TEST(TcStabilize, F5_GearChangeRestartsQualification) {
+	EngineTestHelper eth(engine_type_e::TEST_ENGINE);
+	Rig rig;
+	rig.settle();
+	rig.slipPct = 40;
+	rig.invalidMask = 0b0001;
+	rig.run(100);
+	rig.invalidMask = 0;
+	rig.run(60);
+	int shift = rig.now();
+	rig.gear = 3;
+	rig.run(600);
+	int bite = firstBite(rig, 0);
+	ASSERT_GE(bite, 0);
+	// The gear detector sees the new gear at its next slow callback (within 50 ms)
+	EXPECT_GE(bite, shift + TractionController::kQualifyMs);
+	EXPECT_EQ(engine->module<GearDetector>()->get().value_or(0), 3);
+}
+
+// F7: an independent limit that is stronger than TC's release for a while: what it hid isn't TC's to bring back
+// when it lets go. With partial overlap, TC's own part never grows.
+TEST(TcStabilize, F7_MaskedReleaseNeverComesBack) {
+	for (int limit : {54, 150, 250}) {
+		EngineTestHelper eth(engine_type_e::TEST_ENGINE);
+		Rig rig;
+		stFullBite(rig);
+		stWheels(50, 82.5, 1);
+		ASSERT_EQ(stProduce(), 100);
+		float tcBefore = 0;
+		for (int t = kTickMs; t <= 240; t += kTickMs) {
+			advanceTimeUs(kTickMs * 1000);
+			engineConfiguration->torqueModel.engineMaximum = (t >= 40 && t < 80) ? limit : 0;
+			stConsume();
+			float request = stProduce();
+			float tc = engine->torqueReductionController.getConsumedTractionRequest();
+			if (t > kTickMs) {
+				EXPECT_LE(tc, tcBefore + 1e-4) << limit << " " << t;
+			}
+			if (t >= 80) {
+				// After the limit let go, nothing above TC's own part as it was while the limit held
+				EXPECT_LE(request, 100 * tcBefore + 0.5f) << limit << " " << t;
+			}
+			tcBefore = tc;
+		}
+	}
+}
+
+// F7: an independent limit's spark cut (authorized) runs unchanged through a TC fault release, and TC adds no cut
+TEST(TcStabilize, F7_IndependentCutUnaffectedByTcRelease) {
+	EngineTestHelper eth(engine_type_e::TEST_ENGINE);
+	Rig rig;
+	stFullBite(rig);
+	// Switch to the independent full model, outside native TC permission.
+	engineConfiguration->enableTorqueModel = true;
+	for (auto& row : config->driverTorqueTable) {
+		for (auto& cell : row) { cell = 360; }
+	}
+	config->torqueReductionAllowSparkCut = true;
+	setLinearCurve(config->torqueReductionRetardReqBins, 0, 0.5f, 0.01f);
+	engineConfiguration->torqueModel.engineMaximum = 54;
+	auto& actuator = engine->torqueReductionController;
+	stWheels(50, 82.5, 1);
+	stProduce();
+	float cut = -1;
+	for (int t = kTickMs; t <= 300; t += kTickMs) {
+		advanceTimeUs(kTickMs * 1000);
+		actuator.update();
+		stProduce();
+		if (cut < 0) {
+			cut = actuator.cutFraction;
+			EXPECT_GT(cut, 0);
+		}
+		EXPECT_FLOAT_EQ(actuator.cutFraction, cut) << t;
+	}
+}
+
+// F8: a live edit of the retard curve can't raise TC's retard: never in a release, and not on the tick of the edit
+// during an intervention. Raised last cell, raised first cell, plateau.
+TEST(TcStabilize, F8_CurveEditsNeverRaiseTcRetard) {
+	for (int edit = 0; edit < 3; edit++) {
+		for (bool release : {false, true}) {
+			EngineTestHelper eth(engine_type_e::TEST_ENGINE);
+			Rig rig;
+			stFullBite(rig);
+			stWheels(50, 82.5, release ? 1 : 0);
+			stProduce();
+			float before = stConsume();
+			advanceTimeUs(kTickMs * 1000);
+			stProduce();
+			auto& retard = config->torqueReductionRetard;
+			if (edit == 0) {
+				retard[efi::size(retard) - 1] = 30;
+			} else if (edit == 1) {
+				retard[0] = retard[1];
+			} else {
+				for (size_t i = 3; i < efi::size(retard); i++) {
+					retard[i] = 15;
+				}
+			}
+			ASSERT_TRUE(TorqueReductionController::isCalibrationValid());
+			float after = stConsume();
+			EXPECT_LE(after, before + 1e-4) << edit << release;
+			if (release) {
+				for (int t = 2 * kTickMs; t <= 220; t += kTickMs) {
+					advanceTimeUs(kTickMs * 1000);
+					stProduce();
+					float next = stConsume();
+					EXPECT_LE(next, after + 1e-4) << edit << " " << t;
+					after = next;
+				}
+				EXPECT_EQ(after, 0);
+			}
+		}
+	}
+}
+
+// F8: an authorized cut can't start in a fault release, whatever the curve's last bin is edited to
+TEST(TcStabilize, F8_NoTcCutInReleaseAfterEndpointEdit) {
+	EngineTestHelper eth(engine_type_e::TEST_ENGINE);
+	Rig rig;
+	stFullBite(rig);
+	config->torqueReductionAllowSparkCut = true;
+	auto& actuator = engine->torqueReductionController;
+	stWheels(50, 82.5, 1);
+	stProduce();
+	for (int t = kTickMs; t <= 220; t += kTickMs) {
+		advanceTimeUs(kTickMs * 1000);
+		if (t == 12) {
+			setLinearCurve(config->torqueReductionRetardReqBins, 0, 0.5f, 0.01f);
+		}
+		actuator.update();
+		stProduce();
+		EXPECT_EQ(actuator.cutRequested, 0) << t;
+		EXPECT_EQ(actuator.cutFraction, 0) << t;
+	}
+}
+
+// F9: fueling is the same with traction control off, on (cut-only) or with the full torque model, whatever air
+// sample the model gets, and as before D11: a valid mass with a NaN load still fuels (20 ms in this fixture), a NaN
+// mass gives none, valid samples around them are unaffected. Only the torque model rejects the invalid sample.
+TEST(TcStabilize, F9_FuelingUnchangedByTorqueModelValidation) {
+	for (int mode = 0; mode < 3; mode++) {
+		EngineTestHelper eth(engine_type_e::TEST_ENGINE);
+		setupSimpleTestEngineWithMafAndTT_ONE_trigger(&eth);
+		config->tcOperatingMode = mode == 1 ? TcOperatingMode::Shadow : TcOperatingMode::Disabled;
+		engineConfiguration->enableTorqueModel = mode == 2;
+		struct Sample {
+			AirmassResult air;
+			float pulse;
+		};
+		for (auto s :
+			 {Sample{{1.3440001f, 50}, 20},
+			  Sample{{1.3440001f, NAN}, 20},
+			  Sample{{1.3440001f, 50}, 20},
+			  Sample{{NAN, 50}, 0},
+			  Sample{{1.3440001f, 50}, 20}}) {
+			EXPECT_CALL(*eth.mockAirmass, getAirmass(testing::_, testing::_)).WillOnce(testing::Return(s.air));
+			engine->periodicFastCallback();
+			EXPECT_NEAR(engine->engineState.injectionDuration, s.pulse, 0.001) << mode;
+			bool valid = std::isfinite(s.air.CylinderAirmass) && std::isfinite(s.air.EngineLoadPercent);
+			EXPECT_EQ(engine->fuelComputer.invalidAirSample, !valid) << mode;
+			if (valid) {
+				EXPECT_FLOAT_EQ(engine->fuelComputer.sdAirMassInOneCylinder, s.air.CylinderAirmass);
+			}
+		}
+	}
+}
+
+// F10: another decoder starts everything over: no old brake status or wheel speed survives, TC stands down and
+// waits for the new source
+TEST(TcStabilize, F10_DecoderChangeStartsOver) {
+	EngineTestHelper eth(engine_type_e::TEST_ENGINE);
+	Rig rig;
+	stFullBite(rig);
+	engineConfiguration->canVssNbcType = MK100_UHP;
+	stopCanVss();
+	startCanVss(false);
+	EXPECT_EQ(getCanBrakeStatus(), CanBrakeStatus::NeverReceived);
+	EXPECT_FALSE(Sensor::get(SensorType::WheelSpeedLR).Valid);
+	EXPECT_EQ(stProduce(), 0);
+	EXPECT_EQ(stConsume(), 0);
+}
+
+// F10: a live edit of the decoder or its scaling (before any burn restarts CAN VSS): TC stands down at once
+TEST(TcStabilize, F10_LiveSourceEditStandsDown) {
+	for (int edit = 0; edit < 2; edit++) {
+		EngineTestHelper eth(engine_type_e::TEST_ENGINE);
+		Rig rig;
+		stFullBite(rig);
+		if (edit == 0) {
+			engineConfiguration->canVssNbcType = MK100_UHP;
+		} else {
+			engineConfiguration->canVssScaling = 1.1f;
+		}
+		EXPECT_EQ(stProduce(), 0) << edit;
+		EXPECT_EQ(stConsume(), 0) << edit;
+		// The brake status is from the old source too: that stands TC down at once
+		auto reason = engine->tractionController.getReason();
+		EXPECT_TRUE(reason == Reason::WheelMissing || reason == Reason::BrakeUnknown) << edit << " " << (int)reason;
+	}
+}
+
+// Preserve preview evidence across a burn, but requalify the active path.
+TEST(TcStabilize, F10_UnrelatedBurnKeepsEvidence) {
+	EngineTestHelper eth(engine_type_e::TEST_ENGINE);
+	Rig rig;
+	rig.settle();
+	rig.bite(40, 400);
+	ASSERT_GT(rig.request(), 50);
+	incrementGlobalConfigurationVersion();
+	rig.run(40);
+	EXPECT_EQ(rig.request(), 0);
+	EXPECT_GT((float)engine->tractionController.shadowReduction, 50);
+	EXPECT_EQ(engine->tractionController.tcFaultCount, 0);
+}
+
+// F11: engine protection that has just become visible takes TC's part away at the next ignition pass, before the
+// torque model has run again
+TEST(TcStabilize, F11_ProtectionTakesTcAwayAtTheConsumer) {
+	EngineTestHelper eth(engine_type_e::TEST_ENGINE);
+	Rig rig;
+	stFullBite(rig);
+	stWheels(50, 82.5);
+	stProduce();
+	engine->module<LimpManager>().unmock().fatalError();
+	EXPECT_EQ(stConsume(), 0);
+}
+
+// F12: a malformed-only fault doesn't log a wheel age; a rejected curve doesn't log a request it didn't use
+TEST(TcStabilize, F12_TelemetryOnRejection) {
+	EngineTestHelper eth(engine_type_e::TEST_ENGINE);
+	Rig rig;
+	rig.settle();
+	rig.bite(40, 400);
+	processCanRxVss(wheelFrame(50, 50, 70, 70, 0, 5), getTimeNowNt());
+	stWheels(50, 70);
+	stProduce();
+	EXPECT_EQ(engine->tractionController.getReason(), Reason::Malformed);
+	EXPECT_EQ(engine->tractionController.wheelSpeedAge, 255);
+
+	config->torqueReductionRetard[4] = -1;
+	stConsume();
+	EXPECT_EQ(engine->torqueReductionController.reductionRequest, 0);
+	EXPECT_EQ(engine->torqueReductionController.retardApplied, 0);
+}
+
+/*
+ * A pending fault expires at the first use after its deadline.
+ * A pending command must also expire when its original CAN source changes
+ * even if a new frame arrives before the consumer runs.
+ */
+
+namespace {
+
+// The actuator adds nothing for TC: no retard, no cut, and the spark limiter skips nothing
+void stExpectNoTcUse(const char* what) {
+	auto& actuator = engine->torqueReductionController;
+	EXPECT_EQ(actuator.update(), 0) << what;
+	EXPECT_EQ((float)actuator.retardApplied, 0) << what;
+	EXPECT_EQ((float)actuator.cutFraction, 0) << what;
+	EXPECT_EQ(actuator.cutRequested, 0) << what;
+	for (int i = 0; i < 12; i++) {
+		EXPECT_FALSE(engine->torqueReductionSparkLimiter.shouldSkip()) << what;
+	}
+}
+
+} // namespace
+
+// F3: an invalid or malformed wheel frame arrives, and the torque model doesn't run again until later (or runs after
+// the ignition pass). The deadline is the fault's: zero at the first use from 200 ms on, whichever runs first. A
+// repeated fault and a fresh released brake don't buy more time.
+TEST(TcFinal, F3_UnprocessedFaultExpiresAtFirstUse) {
+	for (bool malformed : {false, true}) {
+		for (int delay : {0, 4, 120, 196, 200, 240, 280}) {
+			for (bool producerFirst : {false, true}) {
+				EngineTestHelper eth(engine_type_e::TEST_ENGINE);
+				Rig rig;
+				stFullBite(rig);
+				ASSERT_GT(stConsume(), 0);
+				auto bad = wheelFrame(50, 50, 82.5, 82.5, malformed ? 0 : 1, malformed ? 7 : 8);
+				processCanRxVss(bad, getTimeNowNt());
+				advanceTimeUs(delay * 1000);
+				processCanRxVss(bad, getTimeNowNt());
+				stBrake(0);
+				if (producerFirst) {
+					stProduce();
+				}
+				if (delay >= kR) {
+					stExpectNoTcUse("first use");
+					EXPECT_EQ(stProduce(), 0);
+					stExpectNoTcUse("next use");
+				} else {
+					EXPECT_LE(stConsume(), stRetard(1 - delay / (float)kR) + 1e-3)
+							<< malformed << " " << delay << " " << producerFirst;
+				}
+			}
+		}
+	}
+}
+
+// F3: once a fault has been seen, nothing that comes later moves its deadline: not good frames, not the producer
+// processing it late, not a second fault
+TEST(TcFinal, F3_NothingExtendsAFaultDeadline) {
+	for (int variant = 0; variant < 3; variant++) {
+		EngineTestHelper eth(engine_type_e::TEST_ENGINE);
+		Rig rig;
+		stFullBite(rig);
+		stConsume();
+		stWheels(50, 82.5, 1);
+		// The ignition pass sees it first
+		stConsume();
+		for (int t = kTickMs; t <= kR + 2 * kTickMs; t += kTickMs) {
+			advanceTimeUs(kTickMs * 1000);
+			if (variant == 0) {
+				// Good frames resume right away
+				if (t % 20 == 0) {
+					stWheels(50, 82.5);
+					stBrake(0);
+				}
+			} else if (variant == 1 && t == 100) {
+				// Another fault half way
+				stWheels(50, 82.5, 0b1000);
+			}
+			// The torque model only from 120 ms (variant 2), else every tick, after the ignition pass
+			float applied = stConsume();
+			if (variant != 2 || t >= 120) {
+				stProduce();
+			}
+			EXPECT_LE(applied, stRetard(1 - t / (float)kR) + 1e-3) << variant << " " << t;
+			if (t >= kR) {
+				EXPECT_EQ(applied, 0) << variant << " " << t;
+			}
+		}
+	}
+}
+
+// F10: a change of decoder, wheel speed scaling or wheel to vehicle speed mode, with or without the burn that restarts
+// CAN VSS: the command already worked out from the old source is never used. Then fresh wheel speeds alone don't let
+// TC act (the brake status has to requalify too), and with both TC acts again.
+TEST(TcFinal, F10_SourceChangeRetiresThePendingCommand) {
+	for (int change = 0; change < 3; change++) {
+		for (bool restart : {true, false}) {
+			EngineTestHelper eth(engine_type_e::TEST_ENGINE);
+			Rig rig;
+			stFullBite(rig);
+			if (change == 0) {
+				engineConfiguration->canVssNbcType = MK100_UHP;
+			} else if (change == 1) {
+				engineConfiguration->canVssScaling = 1.1f;
+			} else {
+				engineConfiguration->wssToVssMode = WssToVssMode::AverageFront;
+			}
+			if (restart) {
+				stopCanVss();
+				startCanVss(false);
+			}
+			stExpectNoTcUse("first use after the change");
+			EXPECT_EQ(stProduce(), 0) << change << restart;
+			stExpectNoTcUse("next use");
+
+			engineConfiguration->canVssNbcType = BMW_e90;
+			engineConfiguration->canVssScaling = 1;
+			engineConfiguration->wssToVssMode = WssToVssMode::AverageRear;
+			stopCanVss();
+			startCanVss(false);
+			rig.sendBrake = false;
+			int start = rig.now();
+			rig.run(360);
+			EXPECT_EQ(rig.maxRequest(start), 0) << "wheels without a new brake status " << change << restart;
+			rig.sendBrake = true;
+			rig.run(100);
+			EXPECT_EQ(rig.request(), 0);
+			rig.run(400);
+			EXPECT_TRUE(engine->tcSession.generation());
+			EXPECT_GT(rig.request(), 0) << change << restart;
+		}
+	}
+}
+
+/*
+ * Callback jitter, demand changes and decoder handover exercise different limits.
+ * These cases check what the controller actually consumes at each boundary.
+ * The following rules apply together.
+ *   D1 After an exceptional scheduling stall, absolute actuator expiry takes priority over the release-rate limit.
+ *   D2 Intervention never increases on invalid evidence; a fixed reduction percentage is not kept by raising the
+ *      absolute torque deficit.
+ *   D3 A decoder change invalidates the previous brake qualification.
+ *   D4 Normal grip recovery and exceptional fault recovery have different requirements.
+ */
+
+// Exercise 4, 8, 12, 16, 156, 4 and 4 ms callback intervals.
+// Neither request nor retard may survive the 200 ms deadline.
+// During fault release the elapsed interval bounds the step, with a five-point limit
+// for intervals through 10 ms. Normal grip recovery follows a separate rate limit.
+// See TcFaults.GripRecoveryUnchanged.
+TEST(TcAdjudicated, R01_JitterAndConsumerDeadline) {
+	EngineTestHelper eth(engine_type_e::TEST_ENGINE);
+	Rig rig;
+	stFullBite(rig);
+	stWheels(50, 82.5, 1);
+	stBrake(0);
+	float previous = stProduce();
+	ASSERT_EQ(previous, 100);
+	int elapsed = 0;
+	for (int step : {4, 8, 12, 16, 156, 4, 4}) {
+		advanceTimeUs(step * 1000);
+		elapsed += step;
+		float applied = stConsume();
+		float next = stProduce();
+		EXPECT_LE(next, previous) << elapsed;
+		EXPECT_LE(previous - next, 0.5f * step + 0.5f) << "time envelope at +" << elapsed;
+		if (step <= 10) {
+			EXPECT_LE(previous - next, 5) << "A4 at +" << elapsed;
+		}
+		if (elapsed >= kR) {
+			EXPECT_EQ(next, 0) << elapsed;
+			EXPECT_EQ(applied, 0) << elapsed;
+		}
+		previous = next;
+	}
+}
+
+// Raise demand from 81 to 648 Nm over 4 ms during a fault release.
+// The absolute deficit must stay bounded even when the required percentage
+// falls sharply.
+TEST(TcAdjudicated, R02_DemandReapplication) {
+	EngineTestHelper eth(engine_type_e::TEST_ENGINE);
+	Rig rig;
+	stFullBite(rig);
+	stWheels(50, 82.5, 1);
+	stBrake(0);
+	ASSERT_EQ(stProduce(), 100);
+	advanceTimeUs(4000);
+	engine->fuelComputer.sdAirMassInOneCylinder = 0.15f;
+	float low = stProduce();
+	float lowNm = low / 100 * 0.15f * 6 * 90;
+	advanceTimeUs(4000);
+	engine->fuelComputer.sdAirMassInOneCylinder = 1.2f;
+	float high = stProduce();
+	float highNm = high / 100 * 1.2f * 6 * 90;
+	EXPECT_LE(high, low);
+	// Within the 0.5 point log resolution at 648 Nm
+	EXPECT_LE(highNm, lowNm + 0.005f * 648);
+	EXPECT_GT(low, 90) << "the release itself is still near full at +8 ms";
+}
+
+// Switch from BMW to MK100 through the stop and start hooks without a new frame.
+// The previous release verdict must expire. The new source starts at NeverReceived.
+// The first use and all subsequent requests must be zero until the new wheel speeds
+// and brake status have qualified.
+TEST(TcAdjudicated, R10_DecoderSwitchDuringIntervention) {
+	EngineTestHelper eth(engine_type_e::TEST_ENGINE);
+	Rig rig;
+	stFullBite(rig);
+	engineConfiguration->canVssNbcType = MK100_UHP;
+	stopCanVss();
+	startCanVss(false);
+	EXPECT_EQ(getCanBrakeStatus(), CanBrakeStatus::NeverReceived);
+	stExpectNoTcUse("first use after the switch");
+	EXPECT_EQ(stProduce(), 0);
+}
+
+// Continue sending brake status every 20 ms while withholding wheel frames.
+// A simultaneous brake gap would restart the independent release timer.
+// Test the last usable wheel interval at 99 ms and the stale intervals at 100 and 101 ms.
+// No rate calculation may cross a stale interval.
+TEST(TcAdjudicated, GapBoundaryWithIndependentBrakeFrames) {
+	for (int ms : {99, 100, 101}) {
+		for (bool pollFirst : {false, true}) {
+			EngineTestHelper eth(engine_type_e::TEST_ENGINE);
+			Rig rig;
+			rig.settle();
+			stWheels(50, 50);
+			stBrake(0);
+			stProduce();
+			for (int t = 1; t <= ms; t++) {
+				advanceTimeUs(1000);
+				if (t % 20 == 0) {
+					stBrake(0);
+				}
+				if (pollFirst && t == ms) {
+					stProduce();
+				}
+			}
+			stWheels(50, 70);
+			float request = stProduce();
+			if (ms == 99) {
+				EXPECT_GT(request, 0) << pollFirst;
+			} else {
+				EXPECT_EQ(request, 0) << ms << pollFirst;
+				EXPECT_EQ(stConsume(), 0) << ms << pollFirst;
+				EXPECT_FALSE(engine->tractionController.getSlip().Value.slipSpeedRate.Valid) << ms << pollFirst;
+			}
+		}
+	}
+}
+
+// A pending positive retard must expire, with zero spark skips throughout.
+TEST(TcAdjudicated, StalledConsumerCannotRevivePendingCut) {
+	EngineTestHelper eth(engine_type_e::TEST_ENGINE);
+	Rig rig;
+	stFullBite(rig);
+	auto& actuator = engine->torqueReductionController;
+	ASSERT_GT(actuator.update(), 0);
+	ASSERT_FALSE(actuator.cutRequested);
+	stWheels(50, 82.5, 1);
+	stProduce();
+	for (int i = 0; i < 49; i++) {
+		advanceTimeUs(4000);
+		stProduce();
+	}
+	advanceTimeUs(4000);
+	stExpectNoTcUse("after the stall");
+	EXPECT_EQ(stProduce(), 0);
+}
+
+TEST(TcAdjudicated, PermissionWithdrawnBeforeUse) {
+	EngineTestHelper eth(engine_type_e::TEST_ENGINE);
+	Rig rig;
+	stFullBite(rig);
+	auto& actuator = engine->torqueReductionController;
+	ASSERT_GT(actuator.update(), 0);
+	ASSERT_FALSE(actuator.cutRequested);
+	ASSERT_GT(stProduce(), 0);
+	engine->tcSession.revoke(TcSession::Stop::Operator);
+	EXPECT_EQ(actuator.update(), 0);
+	EXPECT_FALSE(actuator.cutRequested);
+	EXPECT_EQ((float)actuator.cutFraction, 0);
+	for (int i = 0; i < 12; i++) {
+		EXPECT_FALSE(engine->torqueReductionSparkLimiter.shouldSkip());
+	}
+}
+
+/*
+ * Check source ownership and the recovery budget. A wheel speed source
+ * that is no longer selected cannot issue a command. The torque removed during
+ * fault recovery must never increase at the actuator.
+ */
+
+namespace {
+
+enum class SourceChange {
+	None,
+	Mk100,
+	W202,
+	CanOff,
+	W202Restarted,
+	Mx5,
+	Scaling,
+	Mode
+};
+
+void stChangeSource(SourceChange change) {
+	switch (change) {
+		case SourceChange::None:
+			break;
+		case SourceChange::Mk100:
+			engineConfiguration->canVssNbcType = MK100_UHP;
+			break;
+		case SourceChange::W202:
+			engineConfiguration->canVssNbcType = W202;
+			break;
+		case SourceChange::CanOff:
+			engineConfiguration->enableCanVss = false;
+			break;
+		case SourceChange::W202Restarted:
+			engineConfiguration->canVssNbcType = W202;
+			stopCanVss();
+			startCanVss(false);
+			break;
+		case SourceChange::Mx5:
+			engineConfiguration->canVssNbcType = Mx5_NC;
+			break;
+		case SourceChange::Scaling:
+			engineConfiguration->canVssScaling = 1.1f;
+			break;
+		case SourceChange::Mode:
+			engineConfiguration->wssToVssMode = WssToVssMode::AverageFront;
+			break;
+	}
+}
+
+constexpr SourceChange kChanges[] = {
+		SourceChange::Mk100,
+		SourceChange::W202,
+		SourceChange::CanOff,
+		SourceChange::W202Restarted,
+		SourceChange::Mx5,
+		SourceChange::Scaling,
+		SourceChange::Mode};
+
+} // namespace
+
+// F10: the real fast callback (ignition first, then the torque model), no new frames and no burn after a live change
+// of the wheel speed source. Neither the pending command nor any new one from the old values is used. Unchanged,
+// the same loop keeps acting (positive control).
+TEST(TcFinal2, F10_RealFastLoopAfterASourceChange) {
+	for (auto change :
+		 {SourceChange::None,
+		  SourceChange::Mk100,
+		  SourceChange::W202,
+		  SourceChange::CanOff,
+		  SourceChange::W202Restarted,
+		  SourceChange::Mx5,
+		  SourceChange::Scaling,
+		  SourceChange::Mode}) {
+		EngineTestHelper eth(engine_type_e::TEST_ENGINE);
+		Rig rig;
+		stFullBite(rig);
+		Sensor::setMockValue(SensorType::Map, 95);
+		EXPECT_CALL(*eth.mockAirmass, getAirmass(testing::_, testing::_))
+				.WillRepeatedly(testing::Return(AirmassResult{0.25f, 50}));
+		stChangeSource(change);
+		for (int pass = 0; pass < 4; pass++) {
+			engine->periodicFastCallback();
+			auto& actuator = engine->torqueReductionController;
+			float next = engine->module<TorqueModel>()->m_sparkReductionRequest;
+			if (change == SourceChange::None) {
+				EXPECT_GT((float)actuator.retardApplied, 0) << pass;
+				EXPECT_GT(next, 0) << pass;
+			} else {
+				EXPECT_EQ((float)actuator.retardApplied, 0) << (int)change << " " << pass;
+				EXPECT_EQ(next, 0) << (int)change << " " << pass;
+				EXPECT_EQ(actuator.getConsumedTractionRequest(), 0) << (int)change << " " << pass;
+				EXPECT_EQ(actuator.cutRequested, 0) << (int)change << " " << pass;
+			}
+			advanceTimeUs(4000);
+		}
+	}
+}
+
+// F10: the same with the producer first, and with or without the restart: nothing in a release either (a release
+// would hand back a cut made from the old source)
+TEST(TcFinal2, F10_ProducerFirstNoReleaseFromAnOldSource) {
+	for (auto change : kChanges) {
+		for (bool restart : {false, true}) {
+			EngineTestHelper eth(engine_type_e::TEST_ENGINE);
+			Rig rig;
+			stFullBite(rig);
+			ASSERT_GT(stConsume(), 0);
+			stChangeSource(change);
+			if (restart) {
+				stopCanVss();
+				startCanVss(false);
+			}
+			for (int pass = 0; pass < 3; pass++) {
+				advanceTimeUs(4000);
+				EXPECT_EQ(stProduce(), 0) << (int)change << restart << pass;
+				stExpectNoTcUse("after a source change");
+			}
+		}
+	}
+}
+
+// F10: after a change to a source without CAN wheel speeds and back, TC needs both the wheel speeds and the brake
+// status from the source in use again before it acts
+TEST(TcFinal2, F10_RequalifiesOnTheCurrentSource) {
+	for (auto change : {SourceChange::W202, SourceChange::CanOff, SourceChange::W202Restarted}) {
+		EngineTestHelper eth(engine_type_e::TEST_ENGINE);
+		Rig rig;
+		stFullBite(rig);
+		stChangeSource(change);
+		rig.run(200);
+		EXPECT_EQ(rig.maxRequest(rig.now() - 200), 0) << (int)change;
+
+		engineConfiguration->canVssNbcType = BMW_e90;
+		engineConfiguration->enableCanVss = true;
+		stopCanVss();
+		startCanVss(false);
+		rig.sendBrake = false;
+		int back = rig.now();
+		rig.run(360);
+		EXPECT_EQ(rig.maxRequest(back), 0) << "wheels without a brake status " << (int)change;
+		rig.sendBrake = true;
+		rig.run(100);
+		EXPECT_EQ(rig.request(), 0);
+		rig.run(400);
+		EXPECT_TRUE(engine->tcSession.generation());
+		EXPECT_GT(rig.request(), 0) << (int)change;
+	}
+}
+
+// D2: in a fault release, the torque TC's part stands for as used by the actuator (fraction of the request's gross
+// torque) never grows, through demand steps up and down, to within float rounding, not just within the 0.5 point
+// log resolution
+TEST(TcFinal2, D2_ConsumedDeficitNeverGrows) {
+	EngineTestHelper eth(engine_type_e::TEST_ENGINE);
+	Rig rig;
+	stFullBite(rig);
+	stConsume();
+	stWheels(50, 82.5, 1);
+	stProduce();
+	auto& actuator = engine->torqueReductionController;
+	float previous = actuator.getConsumedTractionDeficit();
+	for (float mass : {0.15f, 1.2f, 0.3f, 1.2f, 0.6f, 1.2f}) {
+		advanceTimeUs(4000);
+		engine->fuelComputer.sdAirMassInOneCylinder = mass;
+		stProduce();
+		stConsume();
+		float deficit = actuator.getConsumedTractionDeficit();
+		float modeled = mass * 6 * 90 * actuator.getConsumedTractionRequest();
+		EXPECT_NEAR(deficit, modeled, 1e-3) << mass;
+		EXPECT_LE(deficit, previous + 1e-3) << mass;
+		previous = deficit;
+	}
+}
+
+/*
+ * When the ignition pass finds a new wheel fault
+ * before the torque model does uses a request made for more gross torque. TC's torque there (consumed fraction x the
+ * request's gross, a modeled Nm, not measured torque or retard) must not exceed what was last used, exactly in float,
+ * at that first use and at every later one.
+ */
+
+namespace {
+
+// Real fast callbacks with this airmass per cylinder (the rig's six cylinders, 90 Nm per gram: gross = mass x 540)
+void stFastInputs(EngineTestHelper& eth, float& mass) {
+	Sensor::setMockValue(SensorType::Map, 95);
+	EXPECT_CALL(*eth.mockAirmass, getAirmass(testing::_, testing::_)).WillRepeatedly([&mass]() {
+		return AirmassResult{mass, 50};
+	});
+}
+
+// Intervening at gross 81 Nm, the next request (for highMass) made but not used yet, then a wheel fault (0 invalid,
+// 1 malformed, 2 invalid then good) 1 ms later. Returns the deficit last used before the fault.
+float stPendingThenFault(EngineTestHelper& eth, Rig& rig, float& mass, float highMass, int kind) {
+	stFullBite(rig);
+	// Enough injector for the high-air samples, so the duty protection doesn't stand TC down; nothing disabled
+	engineConfiguration->injector.flow = 1000;
+	mass = 0.15f;
+	stFastInputs(eth, mass);
+	engine->periodicFastCallback();
+	advanceTimeUs(4000);
+	mass = highMass;
+	engine->periodicFastCallback();
+	EXPECT_EQ(engine->tractionController.getState(), State::Intervening);
+	float prior = engine->torqueReductionController.getConsumedTractionDeficit();
+	EXPECT_GT(prior, 0);
+	advanceTimeUs(1000);
+	if (kind == 1) {
+		processCanRxVss(wheelFrame(50, 50, 82.5, 82.5, 0, 7), getTimeNowNt());
+	} else {
+		stWheels(50, 82.5, 1);
+	}
+	if (kind == 2) {
+		stWheels(50, 82.5);
+	}
+	advanceTimeUs(3000);
+	return prior;
+}
+
+} // namespace
+
+// With rising or falling demand, the first faulted use and the next must stay within the
+// last used torque, in either order, for each kind of fault. No tolerance.
+TEST(TcFinal3, D2_FirstFaultedUseKeepsTheDeficit) {
+	for (float high : {0.15f, 0.16f, 0.3f, 1.2f, 0.1f, 0.05f}) {
+		for (bool producerFirst : {false, true}) {
+			for (int kind : {0, 1, 2}) {
+				EngineTestHelper eth(engine_type_e::TEST_ENGINE);
+				Rig rig;
+				float mass;
+				float prior = stPendingThenFault(eth, rig, mass, high, kind);
+				auto& actuator = engine->torqueReductionController;
+				float priorRetard = actuator.retardApplied;
+				float priorFraction = actuator.getConsumedTractionRequest();
+				if (producerFirst) {
+					stProduce();
+				}
+				engine->periodicFastCallback();
+				EXPECT_TRUE(engine->module<LimpManager>()->allowInjection());
+				EXPECT_TRUE(engine->module<LimpManager>()->allowIgnition());
+				EXPECT_EQ(engine->tractionController.getState(), State::FaultRecovery);
+				float used = actuator.getConsumedTractionDeficit();
+				EXPECT_EQ(used, high * 6 * 90 * actuator.getConsumedTractionRequest());
+				EXPECT_LE(used, prior) << high << " " << producerFirst << " " << kind;
+				EXPECT_LE(actuator.getConsumedTractionRequest(), priorFraction);
+				EXPECT_LE((float)actuator.retardApplied, priorRetard);
+				EXPECT_FALSE(actuator.cutRequested);
+				advanceTimeUs(4000);
+				engine->periodicFastCallback();
+				EXPECT_LE(actuator.getConsumedTractionDeficit(), used) << high << " " << producerFirst << " " << kind;
+			}
+		}
+	}
+}
+
+// Repeat demand changes under both callback orders, with three fixed
+// patterns and a pseudo-random one: the used torque never rises, not even by one float step, and is zero by the
+// deadline
+TEST(TcFinal3, D2_RepeatedDemandNeverRises) {
+	for (bool loop : {false, true}) {
+		for (int pattern = 0; pattern < 4; pattern++) {
+			EngineTestHelper eth(engine_type_e::TEST_ENGINE);
+			Rig rig;
+			stFullBite(rig);
+			float mass = 0.6f;
+			if (loop) {
+				engineConfiguration->injector.flow = 1000;
+				stFastInputs(eth, mass);
+			}
+			auto& actuator = engine->torqueReductionController;
+			stWheels(50, 82.5, 1);
+			stBrake(0);
+			ASSERT_EQ(stProduce(), 100);
+			float previous = actuator.getConsumedTractionDeficit();
+			uint32_t seed = 12345;
+			for (int step = 1; step <= 52; step++) {
+				advanceTimeUs(4000);
+				if (step % 5 == 0) {
+					stBrake(0);
+				}
+				const float seq[] = {0.15f, 1.2f, 0.3f, 1.2f, 0.6f, 1.2f};
+				seed = seed * 1103515245 + 12345;
+				mass = pattern == 0 ? seq[(step - 1) % 6]
+					 : pattern == 1 ? (step % 2 ? 0.15f : 1.2f)
+					 : pattern == 2 ? 0.14f + (float)((step * 127) % 103) / 100.0f
+									: 0.05f + (float)(seed >> 16 & 0x7fff) / 32767.0f * 1.2f;
+				if (loop) {
+					engine->periodicFastCallback();
+				} else {
+					engine->fuelComputer.sdAirMassInOneCylinder = mass;
+					stProduce();
+					actuator.update();
+				}
+				float value = actuator.getConsumedTractionDeficit();
+				EXPECT_GE(value, 0);
+				EXPECT_LE(value, previous) << loop << " " << pattern << " " << step;
+				if (step >= 50) {
+					EXPECT_EQ(value, 0) << loop << " " << pattern;
+				}
+				EXPECT_FALSE(actuator.cutRequested);
+				previous = value;
+			}
+		}
+	}
+}
+
+// The bound itself, over awkward values: the result times gross never exceeds the deficit in float, is never more
+// than asked for, and gives up no more than a few float steps below the exact quotient
+TEST(TcFinal3, D2_WithinDeficitIsExact) {
+	uint32_t seed = 1;
+	auto next = [&] {
+		seed = seed * 1664525 + 1013904223;
+		return (float)(seed >> 8) / (float)(1 << 24);
+	};
+	for (int i = 0; i < 200000; i++) {
+		float gross = 0.001f + next() * 2000;
+		float deficit = next() * gross * 1.5f;
+		float fraction = next();
+		float bounded = TorqueReductionController::withinDeficit(fraction, deficit, gross);
+		ASSERT_LE(bounded * gross, deficit) << gross << " " << deficit << " " << fraction;
+		ASSERT_LE(bounded, fraction);
+		ASSERT_GE(bounded, 0);
+		if (fraction * gross > deficit) {
+			// Within 4 float steps of the exact quotient
+			float floor = deficit / gross;
+			for (int k = 0; k < 4; k++) {
+				floor = std::nextafter(floor, 0.0f);
+			}
+			ASSERT_GE(bounded, floor) << gross << " " << deficit;
+		} else {
+			ASSERT_EQ(bounded, fraction);
+		}
+	}
+	// No gross, or no deficit
+	EXPECT_EQ(TorqueReductionController::withinDeficit(0.5f, 10, 0), 0.5f);
+	EXPECT_EQ(TorqueReductionController::withinDeficit(0.5f, 10, NAN), 0.5f);
+	EXPECT_EQ(TorqueReductionController::withinDeficit(0.5f, 0, 100), 0);
+	EXPECT_EQ(TorqueReductionController::withinDeficit(0, 0, 100), 0);
+}
+
+// The first faulted use with a larger pending request, combined with the other rules that apply there: a stalled
+// callback (the deadline), a source change, a live edit raising the curve, engine protection, an independent limit
+// (its part stays), and zero demand
+TEST(TcFinal3, D2_FaultEntryWithTheOtherRules) {
+	for (int variant = 0; variant < 6; variant++) {
+		EngineTestHelper eth(engine_type_e::TEST_ENGINE);
+		Rig rig;
+		float mass;
+		if (variant == 4) {
+			engineConfiguration->torqueModel.engineMaximum = 54;
+		}
+		float prior = stPendingThenFault(eth, rig, mass, 0.3f, 0);
+		auto& actuator = engine->torqueReductionController;
+		float priorRetard = actuator.retardApplied;
+		switch (variant) {
+			case 0:
+				advanceTimeUs(240000);
+				break;
+			case 1:
+				engineConfiguration->canVssNbcType = W202;
+				break;
+			case 2:
+				config->torqueReductionRetard[efi::size(config->torqueReductionRetard) - 1] = 30;
+				break;
+			case 3:
+				engine->module<LimpManager>().unmock().fatalError();
+				break;
+			case 5:
+				mass = 0;
+				break;
+		}
+		engine->periodicFastCallback();
+		float used = actuator.getConsumedTractionDeficit();
+		EXPECT_LE(used, prior) << variant;
+		EXPECT_FALSE(std::isnan(used)) << variant;
+		if (variant == 0 || variant == 1 || variant == 3) {
+			EXPECT_EQ(used, 0) << variant;
+			EXPECT_EQ(actuator.getConsumedTractionRequest(), 0) << variant;
+		}
+		if (variant == 2) {
+			EXPECT_LE((float)actuator.retardApplied, priorRetard) << "a raised curve doesn't raise TC's retard";
+		}
+		if (variant == 4) {
+			// 162 Nm gross against the independent 54 Nm: two thirds stays the independent limit's
+			EXPECT_TRUE(engine->module<TorqueModel>()->limitedByEngineMax);
+			EXPECT_GE((float)actuator.reductionRequest, 100 * (162 - 54) / 162.0f - 0.5f);
+		}
+		EXPECT_FALSE(actuator.cutRequested) << variant;
+	}
+}
+
+// A complete 0x0CE can be unusable despite all four fields decoding successfully. A pending request
+// at a higher gross must still respect the 81 Nm last consumed, even with no producer between frame and use.
+TEST(TcContract, DecodedZeroBeforeIgnition) {
+	for (float high : {0.1f, 0.15f, 0.16f, 0.30f}) {
+		for (bool producerFirst : {false, true}) {
+			for (bool overwritten : {false, true}) {
+				EngineTestHelper eth(engine_type_e::TEST_ENGINE);
+				Rig rig;
+				stFullBite(rig);
+				float mass = 0.15f;
+				stFastInputs(eth, mass);
+				auto& actuator = engine->torqueReductionController;
+				engine->periodicFastCallback();
+				advanceTimeUs(4000);
+				mass = high;
+				engine->periodicFastCallback();
+				ASSERT_EQ(81, actuator.getConsumedTractionDeficit());
+				ASSERT_EQ(100, (float)engine->module<TorqueModel>()->m_sparkReductionRequest);
+				advanceTimeUs(1000);
+				processCanRxVss(wheelFrame(0, 50, 82.5, 82.5), getTimeNowNt());
+				if (overwritten) {
+					stWheels(50, 82.5);
+				}
+				advanceTimeUs(3000);
+				if (producerFirst) {
+					stProduce();
+				}
+				engine->periodicFastCallback();
+				EXPECT_EQ(engine->tractionController.getState(), State::FaultRecovery);
+				EXPECT_EQ(engine->tractionController.getReason(), Reason::Implausible);
+				float used = actuator.getConsumedTractionDeficit();
+				EXPECT_GT(used, 0);
+				EXPECT_EQ(used, high * 6 * 90 * actuator.getConsumedTractionRequest());
+				EXPECT_LE(used, 81);
+				EXPECT_FALSE(actuator.cutRequested);
+				advanceTimeUs(4000);
+				engine->periodicFastCallback();
+				EXPECT_LE(actuator.getConsumedTractionDeficit(), used);
+			}
+		}
+	}
+}
+
+TEST(TcContract, VetoRetiresPendingAuthority) {
+	for (int fault = 0; fault < 6; fault++) {
+		EngineTestHelper eth(engine_type_e::TEST_ENGINE);
+		Rig rig;
+		stFullBite(rig);
+		auto& actuator = engine->torqueReductionController;
+		ASSERT_GT(actuator.getConsumedTractionDeficit(), 0);
+		auto saved = config->torqueReductionRetard[4];
+		switch (fault) {
+			case 0:
+				config->tcOperatingMode = TcOperatingMode::Disabled;
+				break;
+			case 1:
+				stBrake(1);
+				break;
+			case 2:
+				stBrake(2);
+				stBrake(0);
+				break;
+			case 3:
+				engine->fuelComputer.invalidAirSample = true;
+				break;
+			case 4:
+				config->torqueReductionRetard[4] = -1;
+				break;
+			case 5:
+				engine->engineState.brakePedalState = true;
+				break;
+		}
+		stExpectNoTcUse("veto before producer");
+		EXPECT_EQ(0, actuator.getConsumedTractionDeficit());
+		EXPECT_EQ(0, actuator.getConsumedTractionRequest());
+		config->tcOperatingMode = TcOperatingMode::Active;
+		engine->fuelComputer.invalidAirSample = false;
+		engine->engineState.brakePedalState = false;
+		config->torqueReductionRetard[4] = saved;
+		stBrake(0);
+		stExpectNoTcUse("clearing the input does not restore an old request");
 	}
 }
 
