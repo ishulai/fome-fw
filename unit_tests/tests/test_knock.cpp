@@ -84,3 +84,21 @@ TEST(Knock, Reapply) {
 	// Should have no knock retard
 	EXPECT_FLOAT_EQ(dut.getKnockRetard(), 0);
 }
+
+TEST(Knock, StartWithNeutralGainBeforeFirstFastCallback) {
+	EngineTestHelper eth(engine_type_e::TEST_ENGINE);
+	engineConfiguration->knockRetardAggression = 10;
+	// Reuse nonzero storage, as when a host engine is reconstructed.
+	// A stale per-cylinder gain must not defeat the startup threshold.
+	alignas(MockKnockController) unsigned char storage[sizeof(MockKnockController)];
+	memset(storage, 0x40, sizeof(storage));
+	auto* dut = new (storage) MockKnockController;
+	EXPECT_FALSE(dut->onKnockSenseCompleted(0, 0, 50, 0));
+	EXPECT_EQ(0u, dut->getKnockCount());
+	dut->m_knockThreshold = 20;
+	dut->m_maximumRetard = 8;
+	EXPECT_TRUE(dut->onKnockSenseCompleted(0, 0, 30, 0));
+	EXPECT_EQ(1u, dut->getKnockCount());
+	EXPECT_FLOAT_EQ(2, dut->getKnockRetard());
+	dut->~MockKnockController();
+}
