@@ -44,6 +44,8 @@ or
  - Bound airflow telemetry and report invalid torque inputs without changing the fuel calculation.
  - BMW E8x/E9x (MK60e5) CAN wheel speeds: a wheel the ABS module reports as invalid now only drops out that wheel, instead of freezing all four until they time out. Vehicle speed calculated from the wheels is invalid while any wheel it uses is.
  - BMW E8x/E9x (MK60e5) CAN: truncated frames, remote frames and extended-ID frames are ignored instead of being decoded as wheel speed, brake, vehicle speed or acceleration data.
+ - Native torque reduction now rejects decreasing retard curves, invalid values and unordered request bins. Equal retard values remain valid.
+ - A zero torque reduction request now removes retard even with a nonzero first curve value.
 
 ## December 2026 Release
 

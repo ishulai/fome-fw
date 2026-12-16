@@ -90,3 +90,16 @@ TEST(TorqueReduction, TableAxisToFullRequestNeverCuts) {
 	EXPECT_NEAR(out.retardDeg, 14, 0.1);
 	EXPECT_NEAR(out.cutFraction, 0, 0.001);
 }
+
+TEST(TorqueReduction, ZeroBypassesFirstCell) {
+	EngineTestHelper eth(engine_type_e::TEST_ENGINE);
+	auto& dut = engine->torqueReductionController;
+	EXPECT_EQ(dut.update(), 0);
+	EXPECT_EQ(dut.cutFraction, 0);
+	setupCalibration();
+	config->torqueReductionRetard[0] = 1;
+	dut.setReductionRequest(0);
+	EXPECT_EQ(dut.update(), 0);
+	EXPECT_EQ(dut.cutFraction, 0);
+	EXPECT_NEAR(dut.getReduction(0.05f).retardDeg, 1.5f, 0.01f);
+}

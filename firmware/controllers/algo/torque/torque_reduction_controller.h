@@ -9,6 +9,7 @@
 
 #pragma once
 
+#include "engine_configuration_generated_structures.h"
 #include "torque_reduction_state_generated.h"
 
 struct TorqueReductionOutput {
@@ -23,6 +24,11 @@ public:
 	// Producer entry point. request: 0 = deliver full torque, 1 = eliminate torque.
 	void setReductionRequest(float request);
 
+	// Also checked at startup for either producer.
+	static bool isCalibrationValid();
+	// The retard the current curve gives a request, for logging what traction control would do; changes nothing
+	static float previewRetard(float request);
+
 	// Pure mapping of a reduction request to retard + cut, driven by calibration.
 	// Exposed (and side-effect free) for unit testing.
 	TorqueReductionOutput getReduction(float request) const;
@@ -32,5 +38,17 @@ public:
 	angle_t update();
 
 private:
+	struct Curve {
+		decltype(persistent_config_s::torqueReductionRetardReqBins) bins{};
+		decltype(persistent_config_s::torqueReductionRetard) retard{};
+
+		bool matchesConfig() const;
+		void readConfig();
+		bool valid() const;
+	};
+
+	// The fast loop owns this snapshot. Live edits can precede a burn.
+	mutable Curve m_curve;
+	mutable bool m_valid = false;
 	float m_reductionRequest = 0;
 };
