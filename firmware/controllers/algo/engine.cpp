@@ -79,7 +79,9 @@ void Engine::periodicSlowCallback() {
 		// A trigger interrupt between the timeout test and the reset could
 		// otherwise retire a new start, including its ignition releases.
 		chibios_rt::CriticalSectionLocker lock;
-		if (!rpmCalculator.isStopped() && !triggerCentral.engineMovedRecently(getTimeNowNt())) {
+		// Zero-RPM spin-up counts as stopped for engine math, but still
+		// needs this timeout to release the flash and bench interlocks.
+		if (rpmCalculator.getState() != STOPPED && !triggerCentral.engineMovedRecently(getTimeNowNt())) {
 			OnTriggerSynchronizationLost();
 		}
 	}

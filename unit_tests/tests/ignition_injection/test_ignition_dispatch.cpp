@@ -354,3 +354,24 @@ TEST(IgnitionDispatch, UnrelatedRemapPreservesOwnedBenchRelease) {
 	pin.deInit();
 	dispatchIdle();
 }
+
+TEST(IgnitionDispatch, AbortedSpinUpAllowsRetryOnlyAfterMotionTimeout) {
+	EngineTestHelper eth(engine_type_e::TEST_ENGINE);
+	dispatchSetup();
+	engineConfiguration->isFasterEngineSpinUpEnabled = true;
+	eth.fireRise(5);
+	auto& rpm = engine->rpmCalculator;
+	rpm.setSpinningUp(getTimeNowNt());
+	ASSERT_TRUE(rpm.isSpinningUp());
+	ASSERT_TRUE(rpm.isStopped()); // Zero RPM is insufficient for storage admission.
+	ASSERT_TRUE(engine->triggerCentral.engineMovedRecently());
+	engine->periodicSlowCallback();
+	EXPECT_TRUE(rpm.isSpinningUp());
+	EXPECT_FALSE(FlashInterlock(true));
+	advanceTimeUs(10000000);
+	ASSERT_FALSE(engine->triggerCentral.engineMovedRecently());
+	engine->periodicSlowCallback();
+	EXPECT_EQ(STOPPED, rpm.getState());
+	EXPECT_FALSE(engine->triggerCentral.isSpinningJustForWatchdog);
+	EXPECT_TRUE(FlashInterlock(true));
+}
