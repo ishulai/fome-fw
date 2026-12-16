@@ -30,6 +30,9 @@ or
 
 ## Unreleased
 
+### Added
+ - Enable EFI_PRESERVE_RESIDENT_BOOT to keep the resident bootloader, boot address and startup brownout setting unchanged.
+
 ### Fixed
  - Mark the shared BusFault entry as a Thumb function on Cortex-M7.
 

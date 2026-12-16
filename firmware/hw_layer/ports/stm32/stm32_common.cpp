@@ -483,7 +483,10 @@ void baseMCUInit() {
 	intFlashInitMpu();
 #endif
 
+	// EFI_PRESERVE_RESIDENT_BOOT leaves the brownout level, an option byte, as found
+#if !EFI_PRESERVE_RESIDENT_BOOT
 	BOR_Set(BOR_Level_3); // Previously level 1, lets try level 3 and chceck if it helps with random flash corruptionq
+#endif
 }
 
 extern uint32_t __main_stack_base__;

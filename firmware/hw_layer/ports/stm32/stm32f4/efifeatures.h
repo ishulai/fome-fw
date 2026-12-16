@@ -161,6 +161,13 @@
 #define EFI_EMBED_INI_MSD TRUE
 #endif
 
+// Experimental: leave the resident bootloader and the option bytes exactly as found. Skips the automatic OpenBLT
+// replacement (and its boot address writes) and the startup brownout level change, so normal startup writes neither
+// sector 0 nor the option bytes. The OpenBLT application layout and handoff are unchanged. Compile time only.
+#ifndef EFI_PRESERVE_RESIDENT_BOOT
+#define EFI_PRESERVE_RESIDENT_BOOT FALSE
+#endif
+
 #ifndef EFI_USB_SERIAL
 #define EFI_USB_SERIAL TRUE
 #endif

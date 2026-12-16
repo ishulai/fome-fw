@@ -3,7 +3,11 @@
 #include "bootloader_updater.h"
 #include "crc_accelerator.h"
 
-#if EFI_USE_OPENBLT && CORTEX_MODEL == 7
+// Whether this firmware replaces the resident bootloader. EFI_PRESERVE_RESIDENT_BOOT leaves it, and the boot
+// address, untouched: then nothing here writes flash or option bytes.
+#define BOOTLOADER_AUTO_UPDATE (EFI_USE_OPENBLT && CORTEX_MODEL == 7 && !EFI_PRESERVE_RESIDENT_BOOT)
+
+#if BOOTLOADER_AUTO_UPDATE
 #include "flash_int.h"
 
 // This header is generated during the build from the checksummed bootloader binary
@@ -105,7 +109,7 @@ static void printBootloaderInfo() {
 			(unsigned int)getStoredCrc(bootloader_image),
 			(unsigned int)getBootAddress());
 }
-#endif // EFI_USE_OPENBLT && CORTEX_MODEL == 7
+#endif // BOOTLOADER_AUTO_UPDATE
 
 void updateBootloader() {
 #if CORTEX_MODEL == 7
@@ -126,8 +130,10 @@ void updateBootloader() {
 		efiPrintf("Firmware integrity check failed!");
 	}
 
-#if EFI_USE_OPENBLT && CORTEX_MODEL == 7
+#if BOOTLOADER_AUTO_UPDATE
 	flashBootloader();
 	addConsoleAction("bootloaderinfo", printBootloaderInfo);
+#elif EFI_PRESERVE_RESIDENT_BOOT
+	efiPrintf("Bootloader update: disabled, resident bootloader and boot address left as found");
 #endif
 }
