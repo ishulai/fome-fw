@@ -35,6 +35,10 @@ void TriggerScheduler::schedule(AngleBasedEvent* event, EngPhase angle, action_s
 }
 
 static void dispatchAngle(AngleBasedEvent* event, const EnginePhaseInfo& phase, action_s action) {
+	if (!event->ignitionRelease) {
+		scheduleByAngle(&event->scheduling, phase.timestamp, event->getAngleFromNow(phase), action);
+		return;
+	}
 	const float degreeUs = engine->rpmCalculator.oneDegreeUs;
 	const float ticks = USF2NT(degreeUs * event->getAngleFromNow(phase));
 	if (degreeUs > 0 && ticks >= 0 && ticks < static_cast<float>(INT32_MAX) &&

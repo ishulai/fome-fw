@@ -21,6 +21,7 @@ struct AngleBasedEvent {
 	AngleBasedEvent* next = nullptr;
 
 	TrgPhase eventPhase;
+	bool ignitionRelease = false;
 
 	void setAngle(EngPhase angle);
 
@@ -69,8 +70,9 @@ public:
 	// For a firing slot, the same mechanical passage can straddle angle
 	// zero. Nominal TDC is independent of the timing or dwell command.
 	uint32_t passage = 0;
-	uint32_t consumedPassage = 0;
-	bool consumed = false;
+	uint32_t mechanicalTdc = 0;
+	uint32_t consumedTdc = 0;
+	uint16_t consumedMask = 0;
 	bool waitingForTooth = false;
 	float target = 0;
 
@@ -104,6 +106,7 @@ public:
 	EnginePhaseInfo tooth{};
 	float degreeUs = 0;
 	uint32_t turn = 0;
+	float phaseAdjustment = 0;
 	bool haveTooth = false;
 
 	void onTooth(const EnginePhaseInfo& phase);

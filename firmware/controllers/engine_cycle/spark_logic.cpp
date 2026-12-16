@@ -297,7 +297,7 @@ void IgnitionEventList::invalidate(uint16_t primary, uint16_t trailing) {
 	}
 	for (auto& event : elements) {
 		if (reset) {
-			event.consumed = false;
+			event.consumedMask = 0;
 		}
 		if (event.waitingForTooth) {
 			event.waitingForTooth = false;
@@ -455,6 +455,7 @@ static float distanceToTarget(const IgnitionEvent& event) {
 static void scheduleRelease(IgnitionEvent& event, IgnitionContext ctx) {
 	auto& list = engine->ignitionEvents;
 	const auto distance = distanceToTarget(event);
+	event.sparkEvent.ignitionRelease = true;
 	const auto target = EngPhase{wrapAngleMethod(event.target + 360.0f * static_cast<int32_t>(event.passage - list.turn))};
 	const action_s release{fireSparkAndPrepareNextSchedule, ctx};
 	if (distance <= 0) {
@@ -468,8 +469,8 @@ static void scheduleRelease(IgnitionEvent& event, IgnitionContext ctx) {
 }
 
 static void consumePassage(IgnitionEvent& event) {
-	event.consumed = true;
-	event.consumedPassage = event.passage;
+	event.consumedMask = event.calculateIgnitionOutputMask();
+	event.consumedTdc = event.mechanicalTdc;
 }
 
 // The prepared angle identifies a firing opportunity, not an immutable
@@ -525,7 +526,13 @@ static void planPrimary(IgnitionEvent& event, float target, float dwellMs, float
 	ctx.outputsMask = event.calculateIgnitionOutputMask();
 	ctx.eventIndex = event.cylinderIndex;
 	list.tracking |= 1u << event.cylinderIndex;
-	if (scheduleCharge(event, ctx, phase.timestamp + static_cast<int32_t>(ticks), dwellMs)) {
+	// A fresh command observed at the old HIGH callback can move nominal
+	// HIGH into the past. Never backdate the new charge in this case.
+	efitick_t start = phase.timestamp + static_cast<int32_t>(ticks);
+	if (preparedOffset < 0) {
+		start = std::max(start, getTimeNowNt());
+	}
+	if (scheduleCharge(event, ctx, start, dwellMs)) {
 		scheduleRelease(event, ctx);
 	} else if (event.primary.state == PulseState::Idle && !event.waitingForTooth) {
 		list.tracking &= ~(1u << event.cylinderIndex);
@@ -563,15 +570,23 @@ static float readTarget(const IgnitionEvent& event) {
 
 void IgnitionEventList::onTooth(const EnginePhaseInfo& phase) {
 	chibios_rt::CriticalSectionLocker csl;
+	const float adjustment = getTriggerCentral()->triggerState.m_phaseAdjustment;
 	if (haveTooth) {
-		if (phase.timestamp == tooth.timestamp && phase.currentEngPhase == tooth.currentEngPhase) {
+		const float shift = adjustment - phaseAdjustment;
+		if (!shift && phase.timestamp == tooth.timestamp && phase.currentEngPhase == tooth.currentEngPhase) {
 			return;
 		}
-		if (phase.currentEngPhase.angle < tooth.currentEngPhase.angle ||
-			(phase.currentEngPhase == tooth.currentEngPhase && tooth.currentEngPhase == tooth.nextEngPhase)) {
-			turn += engine->engineState.engineCycle > 360 ? 2 : 1;
+		// Cam acquisition changes the engine angle without advancing the
+		// crank. Count the wrap after removing the change of coordinates.
+		const float delta = phase.currentEngPhase - tooth.currentEngPhase - shift;
+		const auto turnsPerCycle = engine->engineState.engineCycle > 360 ? 2u : 1u;
+		if (delta < 0 || (!delta && tooth.currentEngPhase == tooth.nextEngPhase)) {
+			turn += turnsPerCycle;
+		} else if (delta >= engine->engineState.engineCycle) {
+			turn -= turnsPerCycle;
 		}
 	}
+	phaseAdjustment = adjustment;
 	haveTooth = true;
 	tooth = phase;
 	const float previousClock = degreeUs;
@@ -785,7 +800,8 @@ static bool skipSpark() {
 	return false;
 }
 
-static void scheduleSparkEvent(bool limitedSpark, IgnitionEvent& event, float dwellMs, bool odd, float duration) {
+static void scheduleSparkEvent(bool limitedSpark, IgnitionEvent& event, float dwellMs, bool odd,
+							   float duration, float searchWidth) {
 	auto& list = engine->ignitionEvents;
 	if (event.waitingForTooth || event.primary.state != PulseState::Idle) {
 		return;
@@ -794,7 +810,18 @@ static void scheduleSparkEvent(bool limitedSpark, IgnitionEvent& event, float dw
 	uint32_t passage;
 	if (!locateStart(event.dwellAngle, event.preparedDuration, event.preparedTarget, odd, offset, passage)) {
 		// A newly advanced target (including TC retirement) may need a
-		// start on an earlier tooth. Do not wait for a stale opportunity.
+		// start on an earlier tooth. The configured timing range bounds
+		// the possible start window. Avoid a live timing calculation on
+		// most teeth, especially at high cylinder counts.
+		const auto tdc = engine->cylinders[event.cylinderNumber].getAngleOffset();
+		const auto latest = tdc - engineConfiguration->minimumIgnitionTiming - duration;
+		auto untilLatest = wrapAngleMethod(latest - list.tooth.currentEngPhase.angle);
+		if (odd && untilLatest >= 360) {
+			untilLatest -= 360;
+		}
+		if (untilLatest > searchWidth) {
+			return;
+		}
 		const auto liveTarget = event.unwrappedTarget();
 		if (!std::isfinite(liveTarget) || duration > engine->engineState.engineCycle) {
 			return;
@@ -806,11 +833,22 @@ static void scheduleSparkEvent(bool limitedSpark, IgnitionEvent& event, float dw
 	}
 
 	chibios_rt::CriticalSectionLocker csl;
-	if (FlashInterlock::busy() || !list.isReady || event.waitingForTooth || event.primary.state != PulseState::Idle ||
-		(event.consumed && event.consumedPassage == passage)) {
+	if (FlashInterlock::busy() || !list.isReady || event.waitingForTooth || event.primary.state != PulseState::Idle) {
 		return;
 	}
 
+	// A 360-degree cam correction can transfer the very same physical
+	// passage to a companion slot. Compare crank TDC and pin membership
+	// across slots. Intentional multisparks never enter this admission.
+	const auto mask = event.calculateIgnitionOutputMask();
+	const float tdc = engine->cylinders[event.cylinderNumber].getAngleOffset() - list.phaseAdjustment;
+	const auto mechanicalTdc = passage * (360u * 64u) + static_cast<int32_t>(std::round(tdc * 64));
+	for (const auto& previous : list.elements) {
+		if ((mask & previous.consumedMask) && previous.consumedTdc == mechanicalTdc) {
+			return;
+		}
+	}
+	event.mechanicalTdc = mechanicalTdc;
 	event.passage = passage;
 	if (skipSpark()) {
 		consumePassage(event);
@@ -898,8 +936,17 @@ void onTriggerEventSparkLogic(const EnginePhaseInfo& phase) {
 	}
 	const bool odd = engine->engineState.useOddFireWastedSpark && getCurrentIgnitionMode() == IM_WASTED_SPARK;
 	const float duration = 1000.0f * dwellMs / list.degreeUs;
+	if (!(duration > 0 && std::isfinite(duration) && duration <= engine->engineState.engineCycle)) {
+		return;
+	}
+	float width = phase.nextEngPhase - phase.currentEngPhase;
+	if (width <= 0) {
+		width += engine->engineState.engineCycle;
+	}
+	const float searchWidth = width + engineConfiguration->maximumIgnitionTiming -
+							  engineConfiguration->minimumIgnitionTiming + 0.001f;
 	for (size_t i = 0; i < engine->engineState.cylinderCount; i++) {
-		scheduleSparkEvent(limitedSpark, list.elements[i], dwellMs, odd, duration);
+		scheduleSparkEvent(limitedSpark, list.elements[i], dwellMs, odd, duration, searchWidth);
 	}
 }
 

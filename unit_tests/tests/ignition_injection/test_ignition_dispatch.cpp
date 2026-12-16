@@ -173,3 +173,69 @@ TEST(IgnitionDispatch, RejectedReleaseLeavesNoUnprotectedHigh) {
 		dispatchIdle();
 	}
 }
+
+#include "flash_interlock.h"
+
+TEST(IgnitionDispatch, SkippedBenchPulseCannotSuppressOrReleaseNewOwner) {
+	for (bool cancel : {false, true}) {
+		SCOPED_TRACE(cancel);
+		EngineTestHelper eth(engine_type_e::TEST_ENGINE);
+		dispatchSetup();
+		engineConfiguration->enableTrailingSparks = false;
+		OutputRecorder recorder;
+		ASSERT_TRUE(FlashInterlock::requestBench());
+		const auto now = getTimeNowNt();
+		EXPECT_TRUE(FlashInterlock::pulse(&enginePins.coils[1], now + US2NT(50), now + US2NT(1500)));
+		eth.moveTimeForwardAndInvokeEventsUs(10);
+		if (cancel) {
+			FlashInterlock::finishBench();
+		} else {
+			engine->triggerCentral.isSpinningJustForWatchdog = true;
+		}
+		eth.moveTimeForwardAndInvokeEventsUs(90);
+		EXPECT_FALSE(FlashInterlock::busy());
+		EXPECT_TRUE(recorder.pulses(OutputKind::Coil).empty());
+		onTriggerEventSparkLogic(dispatchWindow(450, 474));
+		eth.moveTimeForwardAndInvokeEventsUs(1700);
+		EXPECT_TRUE(enginePins.coils[1].getLogicValue());
+		EXPECT_TRUE(enginePins.coils[4].getLogicValue());
+		eth.moveTimeForwardAndInvokeEventsUs(10000);
+		FlashInterlock::finishBench();
+		for (int pin : {1, 4}) {
+			auto pulses = recorder.pulses(OutputKind::Coil, pin);
+			ASSERT_EQ(1u, pulses.size());
+			EXPECT_NEAR(100433, pulses[0].startUs, 1);
+			EXPECT_NEAR(103433, pulses[0].endUs, 1);
+			EXPECT_FALSE(pulses[0].stillActive);
+		}
+		dispatchIdle();
+		EXPECT_FALSE(FlashInterlock::busy());
+	}
+}
+
+TEST(IgnitionDispatch, OldBenchReleaseCannotStealNewBenchCharge) {
+	EngineTestHelper eth(engine_type_e::TEST_ENGINE);
+	dispatchSetup();
+	OutputRecorder recorder;
+	const auto now = getTimeNowNt();
+	ASSERT_TRUE(FlashInterlock::requestBench());
+	EXPECT_TRUE(FlashInterlock::pulse(&enginePins.coils[1], now + US2NT(50), now + US2NT(1500)));
+	FlashInterlock::finishBench();
+	eth.moveTimeForwardAndInvokeEventsUs(10);
+	ASSERT_TRUE(FlashInterlock::requestBench());
+	EXPECT_TRUE(FlashInterlock::pulse(&enginePins.coils[1], now + US2NT(100), now + US2NT(3000)));
+	eth.moveTimeForwardAndInvokeEventsUs(1990);
+	EXPECT_TRUE(enginePins.coils[1].getLogicValue());
+	EXPECT_TRUE(FlashInterlock::busy());
+	FlashInterlock::finishBench();
+	EXPECT_FALSE(FlashInterlock(true));
+	eth.moveTimeForwardAndInvokeEventsUs(2000);
+	EXPECT_FALSE(FlashInterlock::busy());
+	EXPECT_TRUE(FlashInterlock(true));
+	auto pulses = recorder.pulses(OutputKind::Coil, 1);
+	ASSERT_EQ(1u, pulses.size());
+	EXPECT_EQ(100100, pulses[0].startUs);
+	EXPECT_EQ(103000, pulses[0].endUs);
+	EXPECT_FALSE(pulses[0].stillActive);
+	dispatchIdle();
+}

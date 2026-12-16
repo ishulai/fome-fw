@@ -90,3 +90,47 @@ TEST(IgnitionCamShift, CompanionCannotRefireSamePassage) {
 TEST(IgnitionCamShift, PendingRetardMustNotFireEarlyAfterSync) {
 	exerciseCamShift(438, true);
 }
+
+TEST(IgnitionCamShift, PreexistingTrimOnCompanion) {
+	// Both trims are already in the prepared plan. No timing edit during
+	// this trace, so a second charge here is a phase ownership problem.
+	for (bool shift : {false, true}) {
+		SCOPED_TRACE(shift);
+		EngineTestHelper eth(engine_type_e::TEST_ENGINE);
+		prepareCamShift();
+		auto& trigger = engine->triggerCentral;
+		engine->cylinders[4].setIgnitionTimingBtdc(0);
+		initializeIgnitionActions();
+		OutputRecorder recorder;
+		for (int angle = 432; angle < 894; angle += 6) {
+			if (shift && angle == 456) {
+				int remainder = 1 - trigger.triggerState.getCrankSynchronizationCounter() % 2;
+				ASSERT_FLOAT_EQ(360, trigger.syncAndReport(2, remainder));
+			}
+			auto tooth = [&](int mechanical) -> TrgPhase {
+				return {wrapAngleMethod(mechanical + trigger.triggerShape.tdcPosition +
+										engineConfiguration->globalTriggerAngleOffset)};
+			};
+			const auto now = tooth(angle);
+			const auto next = tooth(angle + 6);
+			EnginePhaseInfo phase{getTimeNowNt(), now, next, trigger.toEngPhase(now), trigger.toEngPhase(next)};
+			engine->module<TriggerScheduler>()->onEnginePhase(1000, phase);
+			onTriggerEventSparkLogic(phase);
+			eth.moveTimeForwardAndInvokeEventsUs(1000);
+		}
+		for (int pin : {1, 4}) {
+			const auto pulses = recorder.pulses(OutputKind::Coil, pin);
+			for (auto& pulse : pulses) {
+				printf("CAM_TRIM shift=%u pin=%d high=%lld low=%lld\n", unsigned(shift), pin,
+					   (long long)pulse.startUs, (long long)pulse.endUs);
+				EXPECT_FALSE(pulse.stillActive);
+				EXPECT_NEAR(3, pulse.durationMs(), 0.002f);
+			}
+			ASSERT_EQ(2u, pulses.size()) << "pin " << pin;
+			EXPECT_NEAR(103833, pulses[0].endUs, 1);
+			EXPECT_NEAR(shift ? 163833 : 168000, pulses[1].endUs, 1);
+		}
+		EXPECT_EQ(0, engine->scheduler.size());
+		EXPECT_EQ(0, engine->module<TriggerScheduler>()->getQueueSizeForUnitTest());
+	}
+}

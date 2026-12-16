@@ -149,7 +149,17 @@ int getCrankDivider(operation_mode_e operationMode) {
 angle_t TriggerCentral::syncAndReport(int divider, int remainder) {
 	angle_t engineCycle = getEngineCycle(getEngineRotationState()->getOperationMode());
 
-	return triggerState.syncEnginePhase(divider, remainder, engineCycle);
+	chibios_rt::CriticalSectionLocker csl;
+	[[maybe_unused]] const auto before = triggerState.m_phaseAdjustment;
+	const auto shift = triggerState.syncEnginePhase(divider, remainder, engineCycle);
+#if EFI_ENGINE_CONTROL
+	// Retire pending starts before any timer can use the new cam basis.
+	// Old releases use trigger coordinates and the last accepted clock.
+	if (triggerState.m_phaseAdjustment != before) {
+		engine->ignitionEvents.discardPhase();
+	}
+#endif
+	return shift;
 }
 
 /**
