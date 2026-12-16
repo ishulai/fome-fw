@@ -66,7 +66,14 @@ void CanWrite::PeriodicTask(efitick_t) {
 	}
 
 #if EFI_WIDEBAND_FIRMWARE_UPDATE
-	if (engineConfiguration->widebandMode == WidebandMode::FOMEInternal && cycle.isInterval(CI::_50ms)) {
+#if EFI_WIDEBAND_LEGACY_STATUS_CAN2
+	// The wideband is on CAN2: keep its status frames off CAN1
+	bool widebandStatusBus = m_bus == CanBusIndex::Bus1;
+#else
+	bool widebandStatusBus = true;
+#endif
+	if (widebandStatusBus && engineConfiguration->widebandMode == WidebandMode::FOMEInternal &&
+		cycle.isInterval(CI::_50ms)) {
 		sendWidebandInfo(m_bus);
 	}
 #endif

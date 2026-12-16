@@ -168,6 +168,13 @@
 #define EFI_PRESERVE_RESIDENT_BOOT FALSE
 #endif
 
+// Experimental, vehicle-specific: send the wideband ECU status (battery voltage, heater enable) in its original
+// two-byte form, and only on CAN2. Wideband controllers built before mid-2025 accept only that length; newer ones
+// accept it too and keep their power-on pump gain (100%), so widebandPumpGain is not sent. Compile time only.
+#ifndef EFI_WIDEBAND_LEGACY_STATUS_CAN2
+#define EFI_WIDEBAND_LEGACY_STATUS_CAN2 FALSE
+#endif
+
 #ifndef EFI_USB_SERIAL
 #define EFI_USB_SERIAL TRUE
 #endif
