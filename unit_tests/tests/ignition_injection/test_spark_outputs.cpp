@@ -142,9 +142,8 @@ TEST(SparkOutputs, TimingChangesMissNoSparks) {
 
 // Advance jumping by more than the dwell angle in one step, as when the idle timing controller
 // switches from its lower to its upper limit on entering idle (seen at 1450 RPM: 12 to 35 degrees
-// with about 16 degrees of dwell). The charge for the next spark still starts at the old dwell
-// angle, but the new spark angle has already gone by, so that spark is fired by the overdwell
-// backup instead. Its real fire must not stay queued behind it.
+// with about 16 degrees of dwell). An earlier charge opportunity is available. Waiting for
+// the previously prepared start would miss the new target and require the overdwell backup.
 TEST(SparkOutputs, AdvanceStepLargerThanDwellAngle) {
 	EngineTestHelper eth(engine_type_e::TEST_ENGINE);
 	setCrankOperationMode();
@@ -176,8 +175,10 @@ TEST(SparkOutputs, AdvanceStepLargerThanDwellAngle) {
 	auto settled = sim.nowUs();
 	sim.runCycles(4);
 
-	// This is the step that's too big: the backup fires at least one spark
-	EXPECT_GT(engine->outputChannels.overdwellSparkCounter, backupSparksBefore);
+	// A shift larger than the dwell angle no longer has to miss the
+	// first spark. Check the actual edges throughout the transition.
+	EXPECT_EQ(backupSparksBefore, engine->outputChannels.overdwellSparkCounter);
+	EXPECT_TRUE(sparkTimingWithin(recorder, sim, 35, 0.5f, from, /*periodDegrees*/ 360));
 
 	// Nothing re-added to the angle queue, and nothing fired twice
 	EXPECT_EQ(nullptr, unitTestWarningCodeState.recentWarnings.find(ObdCode::CUSTOM_RE_ADDING_INTO_EXECUTION_QUEUE));
@@ -191,5 +192,51 @@ TEST(SparkOutputs, AdvanceStepLargerThanDwellAngle) {
 	// Once the step has gone through, every spark is where it was asked for
 	EXPECT_TRUE(sparkTimingWithin(recorder, sim, 35, 0.5f, settled, /*periodDegrees*/ 360));
 	EXPECT_TRUE(noSparkWithoutCharge(recorder));
-	EXPECT_TRUE(dwellWithin(recorder, 0.75f * dwellMs, 1.8f * dwellMs, from));
+	EXPECT_TRUE(dwellWithin(recorder, 0.98f * dwellMs, 1.02f * dwellMs, from));
+
+	// Preserve the original backup/angle-queue regression on the same
+	// moving wheel. Reverse the step *after* HIGH. The extra 23 degrees
+	// cannot fit in the remaining 8.3 degrees of protection margin.
+	const auto reverseFrom = sim.nowUs();
+	int64_t changedAt = -1;
+	uint16_t pair = 0;
+	sim.onCrankEdge = [&](const SimSample& sample) {
+		if (changedAt >= 0) {
+			return;
+		}
+		for (const auto& event : engine->ignitionEvents.elements) {
+			if (event.primary.state == SparkPulse::State::Charging) {
+				changedAt = sample.timeUs;
+				pair = event.primary.mask;
+				setWholeTimingTable(12);
+				engine->cylinders[event.cylinderNumber].setIgnitionTimingBtdc(12);
+				return;
+			}
+		}
+	};
+	sim.runCycles(2);
+	sim.onCrankEdge = nullptr;
+	ASSERT_GE(changedAt, reverseFrom);
+	const auto afterBackup = sim.nowUs();
+	sim.runCycles(4);
+	EXPECT_EQ(backupSparksBefore + 1, engine->outputChannels.overdwellSparkCounter);
+	unsigned protectedPulses = 0;
+	for (const auto& pulse : recorder.pulses(OutputKind::Coil)) {
+		if (pulse.startUs <= changedAt && pulse.endUs > changedAt) {
+			EXPECT_FALSE(pulse.stillActive);
+			EXPECT_TRUE(pair & (1u << pulse.index));
+			EXPECT_NEAR(1.5f * dwellMs, pulse.durationMs(), 0.002f);
+			++protectedPulses;
+		}
+	}
+	EXPECT_EQ(2u, protectedPulses);
+	EXPECT_EQ(nullptr, unitTestWarningCodeState.recentWarnings.find(ObdCode::CUSTOM_RE_ADDING_INTO_EXECUTION_QUEUE));
+	for (int coil = 0; coil < 4; coil++) {
+		EXPECT_NEAR(2 * 6, sparksSince(recorder, coil, reverseFrom), 1) << "coil " << coil;
+	}
+	EXPECT_TRUE(noTriggerErrors(sim));
+	EXPECT_TRUE(staysSynced(sim, reverseFrom));
+	EXPECT_TRUE(sparkTimingWithin(recorder, sim, 12, 0.5f, afterBackup, /*periodDegrees*/ 360));
+	EXPECT_TRUE(noSparkWithoutCharge(recorder));
+	EXPECT_TRUE(dwellWithin(recorder, 0.8f * dwellMs - 0.002f, 1.5f * dwellMs + 0.002f, reverseFrom));
 }
