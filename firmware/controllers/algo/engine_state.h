@@ -82,6 +82,10 @@ public:
 
 	Timer splitInjectionTimer;
 	bool requestSplitInjection = false;
+
+private:
+	// Keep the rate limiter independent of the centidegree log channel and float Kelvin rounding.
+	double m_chargeTemperatureC = 0;
 };
 
 EngineState* getEngineState();

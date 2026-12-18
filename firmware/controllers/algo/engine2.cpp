@@ -217,21 +217,25 @@ void EngineState::periodicFastCallback() {
 
 void EngineState::updateTChargeK(float rpm, float tps) {
 #if EFI_ENGINE_CONTROL
-	float newTCharge = engine->fuelComputer.getTCharge(rpm, tps);
-	if (!std::isnan(newTCharge)) {
-		// control the rate of change or just fill with the initial value
-		efitick_t nowNt = getTimeNowNt();
-		float secsPassed = timeSinceLastTChargeK.getElapsedSeconds(nowNt);
-		sd.tCharge = (sd.tChargeK == 0) ? newTCharge
-										: limitRateOfChange(
-												  newTCharge,
-												  sd.tCharge,
-												  engineConfiguration->tChargeAirIncrLimit,
-												  engineConfiguration->tChargeAirDecrLimit,
-												  secsPassed);
-		sd.tChargeK = convertCelsiusToKelvin(sd.tCharge);
-		timeSinceLastTChargeK.reset(nowNt);
+	const double target = engine->fuelComputer.getTCharge(rpm, tps);
+	if (!std::isfinite(target)) {
+		return;
 	}
+
+	const auto nowNt = getTimeNowNt();
+	const double rate = target >= m_chargeTemperatureC ? engineConfiguration->tChargeAirIncrLimit
+													  : engineConfiguration->tChargeAirDecrLimit;
+	if (sd.tChargeK == 0 || rate <= 0) {
+		// First sample, or no limit in this direction.
+		m_chargeTemperatureC = target;
+	} else {
+		const double step = rate * timeSinceLastTChargeK.getElapsedSeconds(nowNt);
+		m_chargeTemperatureC = std::clamp(target, m_chargeTemperatureC - step, m_chargeTemperatureC + step);
+	}
+
+	sd.tCharge = static_cast<float>(m_chargeTemperatureC);
+	sd.tChargeK = convertCelsiusToKelvin(static_cast<float>(m_chargeTemperatureC));
+	timeSinceLastTChargeK.reset(nowNt);
 #endif
 }
 

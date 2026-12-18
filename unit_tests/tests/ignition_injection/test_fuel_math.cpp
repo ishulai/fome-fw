@@ -875,3 +875,66 @@ TEST(FuelMath, VeBlends) {
 	EXPECT_NEAR(dut.getVe(1000, 50, false, VeTableType::SpeedDensity), 0.5f, EPS4D);
 	EXPECT_NEAR(dut.getVe(1000, 50, false, VeTableType::AlphaN), 0.5f * 1.05f * 0.9f, EPS4D);
 }
+
+TEST(ChargeTemperature, SubCentidegreeStepsReachAirmass) {
+	EngineTestHelper eth(engine_type_e::TEST_ENGINE);
+	EngineState state;
+	engineConfiguration->tChargeAirIncrLimit = 1;
+	engineConfiguration->tChargeAirDecrLimit = 0.1f;
+	engineConfiguration->displacement = 3;
+	setCylinderCount(6);
+
+	Sensor::setInvalidMockValue(SensorType::Clt);
+	Sensor::setMockValue(SensorType::Iat, 20.28f);
+	state.updateTChargeK(0, 0);
+	Sensor::setMockValue(SensorType::Iat, 80);
+	advanceTimeUs(4000);
+	state.updateTChargeK(1000, 0);
+	EXPECT_NEAR(state.sd.tCharge, 20.28f, 0.00001f);
+	EXPECT_NEAR(state.sd.tChargeK, 293.434f, 0.00004f);
+	for (int i = 1; i < 250; i++) {
+		advanceTimeUs(4000);
+		state.updateTChargeK(1000, 0);
+	}
+	EXPECT_NEAR(state.sd.tChargeK, 294.43f, 0.00004f);
+	EXPECT_NEAR(SpeedDensityBase::getAirmassImpl(0.525f, 34, state.sd.tChargeK),
+				0.525 * 0.5 * 34 / (0.28705 * 294.43), 1e-7);
+
+	Sensor::setMockValue(SensorType::Iat, -10);
+	for (int i = 0; i < 1000; i++) {
+		advanceTimeUs(1000);
+		state.updateTChargeK(1000, 0);
+	}
+	EXPECT_NEAR(state.sd.tChargeK, 294.33f, 0.00004f);
+}
+
+TEST(ChargeTemperature, ElapsedTimeAndRestarts) {
+	EngineTestHelper eth(engine_type_e::TEST_ENGINE);
+	EngineState state;
+	engineConfiguration->tChargeAirIncrLimit = 1;
+	engineConfiguration->tChargeAirDecrLimit = 12.5f;
+	Sensor::setInvalidMockValue(SensorType::Clt);
+	Sensor::setInvalidMockValue(SensorType::Iat);
+	state.updateTChargeK(0, 0);
+	EXPECT_NEAR(state.sd.tChargeK, 273.15f, 0.00004f);
+	Sensor::setMockValue(SensorType::Iat, 65.123f);
+	for (int us : {1000, 3000, 7000, 9000, 0, 23000}) {
+		advanceTimeUs(us);
+		state.updateTChargeK(0, 0);
+	}
+	EXPECT_NEAR(state.sd.tChargeK, 273.193f, 0.00004f);
+	setTimeNowUs(1000);
+	state.updateTChargeK(200, 0);
+	EXPECT_NEAR(state.sd.tChargeK, 273.193f, 0.00004f);
+	advanceTimeUs(4000);
+	state.updateTChargeK(1000, 0);
+	EXPECT_NEAR(state.sd.tChargeK, 273.197f, 0.00004f);
+
+	EngineState restarted;
+	restarted.updateTChargeK(0, 0);
+	EXPECT_NEAR(restarted.sd.tChargeK, 338.273f, 0.00004f);
+	Sensor::setMockValue(SensorType::Iat, 20);
+	advanceTimeUs(8000);
+	restarted.updateTChargeK(200, 0);
+	EXPECT_NEAR(restarted.sd.tChargeK, 338.173f, 0.00004f);
+}
